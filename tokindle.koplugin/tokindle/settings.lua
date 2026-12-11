@@ -1,0 +1,116 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+--[[--
+The plugin's own settings file (spec section 11): a separate LuaSettings
+file in DataStorage:getSettingsDir(). The device token is stored here and is
+never logged. Pure Lua: the store (a LuaSettings object or a fake with
+readSetting/saveSetting/delSetting/flush) is injected.
+]]
+
+local M = {}
+
+M.FILE = "tokindle.lua"
+
+-- Every key the file holds. Keys missing from DEFAULTS default to nil.
+M.KEY_LIST = {
+    "token",
+    "api_base", "api_base_prev", "api_base_fail", "api_base_candidate",
+    "folder",               -- nil: automatic (see main.lua resolveFolder)
+    "auto_check",
+    "interval_min",         -- minutes (O16)
+    "last_check", "last_ok", "last_error", "last_error_kind",
+    "waiting", "waiting_more",
+    "sched",                -- schedule.lua state
+    "delivered",            -- list of records (outcome.lua)
+    "item_fail",            -- map id -> failure record (itemfail.lua)
+    "auth_fail",            -- 401s in a row without token_revoked
+    "invalid",              -- list items the last check could not read
+}
+local KEY_LIST = M.KEY_LIST
+
+M.DEFAULTS = {
+    api_base_fail = 0,
+    auto_check = true,
+    interval_min = 15,
+    waiting = 0,
+    waiting_more = false,
+}
+
+M.INTERVALS = { 15, 30, 60, 180 }
+
+local function valid_interval(n)
+    for _, v in ipairs(M.INTERVALS) do
+        if v == n then
+            return true
+        end
+    end
+    return false
+end
+
+--- Reads the store into a plain table, with defaults and type checks.
+function M.load(store)
+    local st = {}
+    for _, k in ipairs(KEY_LIST) do
+        local v = store:readSetting(k)
+        if v == nil then
+            v = M.DEFAULTS[k]
+        end
+        st[k] = v
+    end
+    if type(st.token) ~= "string" or st.token == "" then
+        st.token = nil
+    end
+    if type(st.auto_check) ~= "boolean" then
+        st.auto_check = true
+    end
+    if not valid_interval(st.interval_min) then
+        st.interval_min = 15
+    end
+    if type(st.delivered) ~= "table" then
+        st.delivered = {}
+    end
+    if type(st.sched) ~= "table" then
+        st.sched = nil
+    end
+    if type(st.item_fail) ~= "table" then
+        st.item_fail = {}
+    end
+    st.auth_fail = tonumber(st.auth_fail) or 0
+    st.invalid = tonumber(st.invalid) or 0
+    if type(st.folder) ~= "string" or st.folder == "" then
+        st.folder = nil
+    end
+    return st
+end
+
+--- Writes the table back and flushes the file.
+function M.save(store, st)
+    for _, k in ipairs(KEY_LIST) do
+        local v = st[k]
+        if v == nil then
+            store:delSetting(k)
+        else
+            store:saveSetting(k, v)
+        end
+    end
+    store:flush()
+end
+
+--- Forgets the pairing (keeps the folder and check preferences, and the
+-- records of delivered books). The server address goes back to the default.
+function M.unpair(st)
+    st.token = nil
+    st.api_base = nil
+    st.api_base_prev = nil
+    st.api_base_fail = 0
+    st.api_base_candidate = nil
+    st.item_fail = {}
+    st.auth_fail = 0
+    st.invalid = 0
+    st.last_error = nil
+    st.last_error_kind = nil
+    st.waiting = 0
+    st.waiting_more = false
+    st.sched = nil
+end
+
+return M

@@ -1,0 +1,875 @@
+-- Smoke test of the KOReader glue (main.lua) against stubbed KOReader modules.
+-- It checks that the menu, events, pairing and a pull run end to end without
+-- raising, and that the UI process never runs network code itself.
+
+local T = _G.T
+local H = require("support/helpers")
+
+local env
+
+local function reset_env()
+    env = {
+        shown = {},          -- widgets passed to UIManager:show
+        scheduled = {},
+        dirs = {},
+        pipes = {},
+        child_fns = {},
+        done = {},
+        settings_dir = H.tmpdir(),
+        home = H.tmpdir(),
+        reader_settings = {},
+        online = true,
+    }
+    env.dirs[env.home] = true
+    env.dirs[env.settings_dir] = true
+end
+
+local function class(base)
+    base = base or {}
+    base.__index = base
+    function base:extend(o)
+        o = o or {}
+        o.__index = o
+        return setmetatable(o, self)
+    end
+    function base:new(o)
+        o = o or {}
+        setmetatable(o, self)
+        if o.init then o:init() end
+        return o
+    end
+    return base
+end
+
+local function install_stubs()
+    local preload = package.preload
+    for _, name in ipairs({ "datastorage", "device", "ui/widget/infomessage", "luasettings", "ui/uimanager",
+        "ui/widget/container/widgetcontainer", "ffi/util", "libs/libkoreader-lfs", "logger", "rapidjson",
+        "gettext", "ui/network/manager", "ui/widget/buttondialog", "ui/widget/confirmbox", "ui/downloadmgr",
+        "ui/widget/qrmessage", "apps/filemanager/filemanager", "main", "pluginshare" }) do
+        package.loaded[name] = nil
+    end
+    for k in pairs(package.loaded) do
+        if k:match("^tokindle/") then package.loaded[k] = nil end
+    end
+
+    preload["datastorage"] = function()
+        return {
+            getSettingsDir = function() return env.settings_dir end,
+            getDataDir = function() return env.settings_dir end,
+        }
+    end
+    preload["device"] = function()
+        return {
+            model = "Kindle PaperWhite 5",
+            home_dir = env.home,
+            screen = { getWidth = function() return 1236 end, getHeight = function() return 1648 end },
+            isKobo = function() return false end,
+            isKindle = function() return true end,
+            getPowerDevice = function()
+                return { getCapacity = function() return env.capacity or 80 end,
+                         isCharging = function() return false end,
+                         resetT1Timeout = function() env.t1 = (env.t1 or 0) + 1 end }
+            end,
+        }
+    end
+    preload["ui/widget/infomessage"] = function()
+        local W = class({})
+        return W
+    end
+    preload["ui/widget/buttondialog"] = function() return class({}) end
+    preload["ui/widget/confirmbox"] = function() return class({}) end
+    preload["ui/widget/qrmessage"] = function() return class({}) end
+    preload["ui/downloadmgr"] = function()
+        local D = class({})
+        function D:chooseDir() env.chose_dir = true end
+        return D
+    end
+    preload["apps/filemanager/filemanager"] = function() return { instance = nil } end
+    preload["luasettings"] = function()
+        return {
+            open = function(_, path)
+                env.settings_path = path
+                return H.fake_store()
+            end,
+        }
+    end
+    preload["ui/uimanager"] = function()
+        return {
+            show = function(_, w) env.shown[#env.shown + 1] = w end,
+            close = function(_, w) env.closed = w; env.closed_all = env.closed_all or {}; env.closed_all[w] = true end,
+            preventStandby = function() env.prevent = (env.prevent or 0) + 1 end,
+            allowStandby = function() env.prevent = env.prevent - 1 end,
+            scheduleIn = function(_, s, f) env.scheduled[#env.scheduled + 1] = { s = s, f = f } end,
+            unschedule = function(_, f)
+                for i = #env.scheduled, 1, -1 do
+                    if env.scheduled[i].f == f then table.remove(env.scheduled, i) end
+                end
+            end,
+        }
+    end
+    preload["ui/widget/container/widgetcontainer"] = function() return class({}) end
+    env.plugin_share = {}
+    preload["pluginshare"] = function() return env.plugin_share end
+    preload["ffi/util"] = function()
+        return {
+            template = function(s, ...)
+                local args = { ... }
+                return (s:gsub("%%(%d)", function(n) return tostring(args[tonumber(n)]) end))
+            end,
+            realpath = function(p) return p end,
+            fsyncOpenedFile = function() return true end,
+            runInSubProcess = function(fn)
+                env.nfd = (env.nfd or 0) + 1
+                local fd = env.nfd
+                env.pipes[fd] = ""
+                env.child_fns[fd] = fn
+                return 5000 + fd, fd
+            end,
+            writeToFD = function(fd, data) env.pipes[fd] = env.pipes[fd] .. data return true end,
+            isSubProcessDone = function(pid) return env.done[pid - 5000] == true end,
+            getNonBlockingReadSize = function(fd) return #(env.pipes[fd] or "") end,
+            readAllFromFD = function(fd) local d = env.pipes[fd]; env.pipes[fd] = nil; return d end,
+            terminateSubProcess = function(pid) env.done[pid - 5000] = true end,
+        }
+    end
+    preload["libs/libkoreader-lfs"] = function()
+        return {
+            attributes = function(path, what)
+                if what == "mode" then
+                    return env.dirs[path] and "directory" or (H.exists(path) and "file" or nil)
+                end
+                return nil
+            end,
+            mkdir = function(p) env.dirs[p] = true return true end,
+        }
+    end
+    preload["logger"] = function()
+        local l = {}
+        l.warn = function(...) env.warned = table.concat({ ... }, " ") end
+        l.info = function() end
+        l.dbg = function() end
+        return l
+    end
+    preload["rapidjson"] = function()
+        local j = H.json
+        return { null = j.null, array = j.array, object = j.object, decode = j.decode, encode = j.encode }
+    end
+    preload["gettext"] = function()
+        return setmetatable({ ngettext = function(s, p, n) return n == 1 and s or p end },
+            { __call = function(_, s) return s end })
+    end
+    preload["ui/network/manager"] = function()
+        return {
+            runWhenOnline = function(_, cb) if env.online then cb() end end,
+            isWifiOn = function() return not env.wifi_off end,
+            isConnected = function() return true end,
+        }
+    end
+    _G.G_reader_settings = {
+        readSetting = function(_, k) return env.reader_settings[k] end,
+    }
+end
+
+--- Delivers a child result for job fd and runs the poll timers.
+local function finish_child(fd, result)
+    env.pipes[fd] = H.json.encode(result)
+    env.done[fd] = true
+    for _ = 1, 5 do
+        local idx
+        for i, s in ipairs(env.scheduled) do
+            if s.s <= 2 then idx = i break end
+        end
+        if not idx then break end
+        local s = table.remove(env.scheduled, idx)
+        s.f()
+    end
+end
+
+local function texts()
+    local out = {}
+    for _, w in ipairs(env.shown) do
+        out[#out + 1] = w.text or w.title or ""
+    end
+    return table.concat(out, "\n")
+end
+
+local function find_item(items, text)
+    for _, it in ipairs(items) do
+        local t = it.text or (it.text_func and it.text_func())
+        if t and t:find(text, 1, true) then return it end
+    end
+end
+
+local function load_plugin()
+    reset_env()
+    install_stubs()
+    local Plugin = dofile("tokindle.koplugin/main.lua")
+    local registered
+    local p = Plugin:new{ path = "tokindle.koplugin", ui = { menu = { registerToMainMenu = function(_, x) registered = x end } } }
+    T.eq(registered, p)
+    local menu = {}
+    p:addToMainMenu(menu)
+    return p, menu
+end
+
+--- Pairs through the menu (children 1 and 2). Returns the inbox items.
+local function pair(menu)
+    local items = menu.tokindle.sub_item_table_func()
+    find_item(items, "Pair this device").callback()
+    local n = #env.child_fns
+    finish_child(n, { kind = "ok", device_code = "dc", user_code = "123456",
+        verify_url = "https://tokindle.in/connect?code=123456", interval = 5, expires_in = 600 })
+    for i, s in ipairs(env.scheduled) do if s.s == 5 then table.remove(env.scheduled, i).f() break end end
+    finish_child(#env.child_fns, { kind = "ok", state = "approved", token = "tok" })
+    return menu.tokindle.sub_item_table_func()
+end
+
+local function settings_of(items)
+    return find_item(items, "Settings").sub_item_table_func()
+end
+
+local function take(seconds)
+    for i, s in ipairs(env.scheduled) do
+        if s.s == seconds then return table.remove(env.scheduled, i) end
+    end
+end
+
+T.describe("main.lua (stubbed KOReader)", function()
+    T.it("registers Tools > toKindle with the five entries", function()
+        local _, menu = load_plugin()
+        T.eq(menu.tokindle.sorting_hint, "tools")
+        T.eq(menu.tokindle.text, "toKindle")
+        -- flattened (decision 2026-12-12): the items sit directly under
+        -- toKindle, with no single "Inbox" child level
+        T.eq(menu.tokindle.sub_item_table, nil)
+        local items = menu.tokindle.sub_item_table_func()
+        for _, it in ipairs(items) do
+            T.ok(it.text ~= "Inbox", "no Inbox level")
+        end
+        for _, name in ipairs({ "Inbox:", "Check now", "Pair this device", "Settings" }) do
+            T.ok(find_item(items, name), name)
+        end
+        T.ok(env.settings_path:find("tokindle.lua$"))
+    end)
+
+    T.it("Status works before pairing", function()
+        local _, menu = load_plugin()
+        local items = menu.tokindle.sub_item_table_func()
+        find_item(items, "Inbox:").callback()
+        T.ok(texts():find("Paired: no", 1, true))
+        T.ok(texts():find("Automatic: " .. env.home, 1, true))
+    end)
+
+    T.it("Settings entries render", function()
+        local _, menu = load_plugin()
+        local items = menu.tokindle.sub_item_table_func()
+        local s = find_item(items, "Settings").sub_item_table_func()
+        T.ok(find_item(s, "Delivery folder"))
+        local interval = find_item(s, "Check interval")
+        T.eq(#interval.sub_item_table_func(), 4)
+        find_item(s, "Delivery folder").callback()
+        T.ok(env.chose_dir)
+    end)
+
+    T.it("no periodic timer while unpaired", function()
+        load_plugin()
+        for _, s in ipairs(env.scheduled) do
+            T.ok(s.s < 60, "only the short journal check")
+        end
+    end)
+
+    T.it("a wake check retries at +25 s and +45 s while Wi-Fi is down (I2)", function()
+        local p, menu = load_plugin()
+        pair(menu)
+        local children = #env.child_fns
+        env.wifi_off = true
+        p:onResume()
+        local first = take(10)
+        T.ok(first, "first try at +10 s")
+        first.f()
+        T.eq(#env.child_fns, children, "no fork while Wi-Fi is down")
+        local second = take(15)
+        T.ok(second, "retry 15 s later (+25 s)")
+        second.f()
+        T.eq(#env.child_fns, children)
+        local third = take(20)
+        T.ok(third, "retry 20 s later (+45 s)")
+        env.wifi_off = false
+        third.f()
+        T.eq(#env.child_fns, children + 1, "the check runs once Wi-Fi is up")
+        T.eq(take(15), nil)
+        T.eq(take(20), nil)
+    end)
+
+    T.it("wake retries stop after three tries and on suspend", function()
+        local p, menu = load_plugin()
+        pair(menu)
+        local children = #env.child_fns
+        env.wifi_off = true
+        p:onResume()
+        take(10).f()
+        take(15).f()
+        take(20).f()
+        T.eq(take(15), nil)
+        T.eq(take(20), nil)
+        T.eq(#env.child_fns, children)
+        p:onResume()
+        take(10).f()
+        p:onSuspend()
+        T.eq(take(15), nil, "cancelled on suspend")
+    end)
+
+    T.it("the UI process never touches metadata.calibre; Status shows holds and unreadable items (I3, I1, I7)", function()
+        local _, menu = load_plugin()
+        env.reader_settings.inbox_dir = env.home
+        local items = pair(menu)
+        find_item(items, "Check now").callback()
+        local n = #env.child_fns
+        local book = env.home .. "/A - B.epub"
+        H.write(book, "x")
+        finish_child(n, { status = "ok", list_kind = "ok", waiting = 1, reacked = 0, invalid = 2, held = 0,
+            errors = { { id = "bad", sha256 = string.rep("c", 64), kind = "hash_mismatch", error = "x" } },
+            delivered = { { id = "i1", path = book, uuid = "u1", title = "B", authors = { "A" }, size = 1, acked = true } },
+            meta_mtime = 5 })
+        T.ok(texts():find("1 new book", 1, true))
+        T.no(H.exists(env.home .. "/.metadata.calibre"), "written by the child only")
+        T.no(H.exists(env.home .. "/metadata.calibre"))
+        find_item(items, "Inbox:").callback()
+        T.ok(texts():find("1 book held back after a failed check", 1, true))
+        T.ok(texts():find("2 books could not be read (update the plugin)", 1, true))
+        T.ok(env.warned and env.warned:find("could not be read", 1, true), tostring(env.warned))
+    end)
+
+    T.it("Unpair resets the server address and revokes the token in a child (I4, contract)", function()
+        local _, menu = load_plugin()
+        local items = pair(menu)
+        find_item(items, "Inbox:").callback()
+        T.ok(texts():find("Server: https://api.tokindle.in", 1, true))
+        local before = #env.child_fns
+        find_item(items, "Unpair").callback()
+        env.shown[#env.shown].ok_callback()
+        T.ok(texts():find("no longer paired", 1, true))
+        T.eq(#env.child_fns, before + 1, "POST /v1/token/revoke runs in a child")
+        -- a confirmed revoke shows nothing more
+        local shown = #env.shown
+        finish_child(#env.child_fns, { kind = "ok" })
+        T.eq(#env.shown, shown)
+    end)
+
+    T.it("keeps the device awake once a book downloads, and lets go when the check ends (I1)", function()
+        local p, menu = load_plugin()
+        -- the live AutoSuspend instance, as FileManager registers it
+        local pokes = 0
+        p.ui.autosuspend = { auto_suspend_timeout_seconds = 480,
+                             onInputEvent = function() pokes = pokes + 1 end }
+        local items = pair(menu)
+        find_item(items, "Check now").callback()
+        local n = #env.child_fns
+        local poll = take(2)
+        poll.f()
+        T.eq(env.prevent or 0, 0, "no hold before bytes flow")
+        H.write(env.settings_dir .. "/tokindle_downloading", "1")
+        take(2).f()
+        T.eq(env.prevent, 1, "preventStandby")
+        T.eq(env.plugin_share.pause_auto_suspend, nil, "never the pause flag on a Kindle (review C1)")
+        T.eq(pokes, 1, "AutoSuspend told the user is active")
+        T.ok((env.t1 or 0) >= 1, "Kindle t1 timer reset")
+        finish_child(n, { status = "ok", list_kind = "empty" })
+        T.eq(env.prevent, 0, "released when the check ends")
+        T.no(H.exists(env.settings_dir .. "/tokindle_downloading"), "flag cleared")
+    end)
+
+    T.it("a suspend (power button or cover) releases the hold at once (I1)", function()
+        local p, menu = load_plugin()
+        local items = pair(menu)
+        find_item(items, "Check now").callback()
+        H.write(env.settings_dir .. "/tokindle_downloading", "1")
+        take(2).f()
+        T.eq(env.prevent, 1)
+        p:onSuspend()
+        T.eq(env.prevent, 0)
+    end)
+
+    T.it("a suspend releases the hold first, even when a later step fails (review I-2)", function()
+        local p, menu = load_plugin()
+        local items = pair(menu)
+        find_item(items, "Check now").callback()
+        H.write(env.settings_dir .. "/tokindle_downloading", "1")
+        take(2).f()
+        T.eq(env.prevent, 1)
+        package.loaded["ui/uimanager"].unschedule = function() error("boom") end
+        p:onSuspend()
+        T.eq(env.prevent, 0, "released although the rest of onSuspend failed")
+        T.no(H.exists(env.settings_dir .. "/tokindle_downloading"))
+    end)
+
+    T.it("no keep-awake on a battery below 30 % (I1)", function()
+        local _, menu = load_plugin()
+        local items = pair(menu)
+        env.capacity = 25
+        find_item(items, "Check now").callback()
+        H.write(env.settings_dir .. "/tokindle_downloading", "1")
+        take(2).f()
+        T.eq(env.prevent or 0, 0)
+        T.eq(env.plugin_share.pause_auto_suspend, nil)
+    end)
+
+    T.it("Status shows books saved so far while a check runs (M3)", function()
+        local _, menu = load_plugin()
+        local items = pair(menu)
+        find_item(items, "Check now").callback()
+        H.write(env.settings_dir .. "/tokindle_journal.json",
+            '[{"id":"j1","path":"' .. env.home .. '/X.epub","uuid":"u","title":"X","authors":["A"],"size":1,"acked":true}]')
+        find_item(items, "Inbox:").callback()
+        T.ok(texts():find("A check is running now: 1 book saved so far.", 1, true))
+    end)
+
+    T.it("the confirm texts say waiting books are removed (R2)", function()
+        local _, menu = load_plugin()
+        local items = pair(menu)
+        find_item(items, "Unpair").callback()
+        T.ok(env.shown[#env.shown].text:find("Books still waiting on the server for this device are removed", 1, true))
+        find_item(settings_of(items), "Pair again").callback()
+        T.ok(env.shown[#env.shown].text:find("Books still waiting on the server for this device are removed", 1, true))
+    end)
+
+    T.it("Unpair with Wi-Fi off does not try to revoke, and says to remove it on the website", function()
+        local _, menu = load_plugin()
+        local items = pair(menu)
+        local before = #env.child_fns
+        env.wifi_off = true
+        find_item(items, "Unpair").callback()
+        env.shown[#env.shown].ok_callback()
+        T.eq(#env.child_fns, before)
+        T.ok(texts():find("Remove this device at tokindle.in too", 1, true))
+    end)
+
+    T.it("Unpair: a failed revoke says to remove it on the website; a done one says nothing more", function()
+        local _, menu = load_plugin()
+        local items = pair(menu)
+        find_item(items, "Unpair").callback()
+        env.shown[#env.shown].ok_callback()
+        finish_child(#env.child_fns, { kind = "transient", error = "x" })
+        T.ok(texts():find("Remove this device at tokindle.in too", 1, true))
+        local _2, menu2 = load_plugin()
+        local items2 = pair(menu2)
+        find_item(items2, "Unpair").callback()
+        env.shown[#env.shown].ok_callback()
+        finish_child(#env.child_fns, { kind = "ok" })
+        T.no(texts():find("Remove this device at tokindle.in too", 1, true))
+    end)
+
+    T.it("Pair it again revokes the old token first, then pairs (I5)", function()
+        local _, menu = load_plugin()
+        local items = pair(menu)
+        local before = #env.child_fns
+        find_item(settings_of(items), "Pair again").callback()
+        T.ok(texts():find("Pair it again?", 1, true))
+        env.shown[#env.shown].ok_callback()
+        T.eq(#env.child_fns, before + 1, "the revoke runs first, alone")
+        finish_child(before + 1, { kind = "ok" })
+        T.eq(#env.child_fns, before + 2, "pair/start follows the revoke")
+        find_item(items, "Inbox:").callback()
+        T.ok(texts():find("Paired: no", 1, true), "the revoked pairing is forgotten")
+        finish_child(before + 2, { kind = "ok", device_code = "dc2", user_code = "654321",
+            verify_url = "https://tokindle.in/connect?code=654321", interval = 5, expires_in = 600 })
+        T.ok(texts():find("654 321", 1, true), "the new code is shown")
+    end)
+
+    T.it("Pair it again still pairs when the revoke fails, and keeps the old pairing meanwhile", function()
+        local _, menu = load_plugin()
+        local items = pair(menu)
+        local before = #env.child_fns
+        find_item(settings_of(items), "Pair again").callback()
+        env.shown[#env.shown].ok_callback()
+        finish_child(before + 1, { kind = "transient", error = "x" })
+        T.eq(#env.child_fns, before + 2, "pair/start runs anyway")
+        find_item(items, "Inbox:").callback()
+        T.ok(texts():find("Paired: yes", 1, true))
+    end)
+
+    T.it("suspend stops an open pairing; it can be started again (m8)", function()
+        local p, menu = load_plugin()
+        local items = menu.tokindle.sub_item_table_func()
+        find_item(items, "Pair this device").callback()
+        finish_child(1, { kind = "ok", device_code = "dc", user_code = "123456",
+            verify_url = "https://tokindle.in/connect?code=123456", interval = 5, expires_in = 600 })
+        p:onSuspend()
+        T.eq(take(5), nil, "no pair poll left scheduled")
+        T.eq(#env.child_fns, 1)
+        p:onResume()
+        find_item(items, "Pair this device").callback()
+        T.eq(#env.child_fns, 2, "a new pair/start")
+    end)
+
+    T.it("a token issued while the pairing was stopped is still kept", function()
+        local p, menu = load_plugin()
+        local items = menu.tokindle.sub_item_table_func()
+        find_item(items, "Pair this device").callback()
+        finish_child(1, { kind = "ok", device_code = "dc", user_code = "123456",
+            verify_url = "https://tokindle.in/connect?code=123456", interval = 5, expires_in = 600 })
+        take(5).f()
+        T.eq(#env.child_fns, 2, "a poll is in flight")
+        p:onSuspend()
+        finish_child(2, { kind = "ok", state = "approved", token = "tok" })
+        find_item(items, "Inbox:").callback()
+        T.ok(texts():find("Paired: yes", 1, true))
+    end)
+
+    T.it("a pairing refused after approval shows the device-limit message", function()
+        local _, menu = load_plugin()
+        local items = menu.tokindle.sub_item_table_func()
+        find_item(items, "Pair this device").callback()
+        finish_child(1, { kind = "ok", device_code = "dc", user_code = "123456",
+            verify_url = "https://tokindle.in/connect?code=123456", interval = 5, expires_in = 600 })
+        take(5).f()
+        finish_child(2, { kind = "ok", state = "denied" })
+        T.ok(texts():find("Pairing refused: device limit reached or denied on the website", 1, true))
+    end)
+
+    T.it("slow_down uses the server's interval", function()
+        local _, menu = load_plugin()
+        local items = menu.tokindle.sub_item_table_func()
+        find_item(items, "Pair this device").callback()
+        finish_child(1, { kind = "ok", device_code = "dc", user_code = "123456",
+            verify_url = "https://tokindle.in/connect?code=123456", interval = 5, expires_in = 600 })
+        take(5).f()
+        finish_child(2, { kind = "ok", state = "slow_down", interval = 12 })
+        T.ok(take(12), "next poll after the server's 12 s")
+    end)
+
+    T.it("books saved by a stopped pull are still recorded and announced", function()
+        local _, menu = load_plugin()
+        local items = menu.tokindle.sub_item_table_func()
+        find_item(items, "Pair this device").callback()
+        finish_child(1, { kind = "ok", device_code = "dc", user_code = "123456",
+            verify_url = "https://tokindle.in/connect?code=123456", interval = 5, expires_in = 600 })
+        for i, s in ipairs(env.scheduled) do if s.s == 5 then table.remove(env.scheduled, i).f() break end end
+        finish_child(2, { kind = "ok", state = "approved", token = "tok" })
+        items = menu.tokindle.sub_item_table_func()
+        find_item(items, "Check now").callback()
+        -- the child saved a book and journaled it, then was stopped
+        H.write(env.settings_dir .. "/tokindle_journal.json",
+            '[{"id":"j1","path":"' .. env.home .. '/X.epub","uuid":"u","title":"X","authors":["A"],"size":1,"acked":true}]')
+        finish_child(3, { status = "aborted", error = "stopped" })
+        T.ok(texts():find("1 new book", 1, true))
+        T.no(H.exists(env.settings_dir .. "/tokindle_journal.json"), "journal cleared")
+    end)
+
+    T.it("pairs, then pulls a book and shows the toast", function()
+        local p, menu = load_plugin()
+        local items = menu.tokindle.sub_item_table_func()
+        find_item(items, "Pair this device").callback()
+        T.eq(#env.child_fns, 1, "pair/start runs in a child")
+        finish_child(1, { kind = "ok", device_code = "dc", user_code = "123456",
+            verify_url = "https://tokindle.in/connect?code=123456", interval = 5, expires_in = 600 })
+        T.ok(texts():find("123 456", 1, true), "code shown, grouped")
+        T.ok(texts():find("https://tokindle.in/connect", 1, true))
+        -- the poll timer fires: a pair/poll child starts
+        local poll
+        for i, s in ipairs(env.scheduled) do if s.s == 5 then poll = table.remove(env.scheduled, i) break end end
+        T.ok(poll, "poll scheduled at the server's interval")
+        poll.f()
+        T.eq(#env.child_fns, 2)
+        finish_child(2, { kind = "ok", state = "approved", token = "secret-token" })
+        T.ok(texts():find("This device is paired", 1, true))
+
+        -- Check now: a pull runs in a child; the UI applies the result
+        items = menu.tokindle.sub_item_table_func()
+        find_item(items, "Check now").callback()
+        T.eq(#env.child_fns, 3, "pull runs in a child")
+        local book = env.home .. "/A - B.epub"
+        H.write(book, "x")
+        finish_child(3, { status = "ok", list_kind = "ok", waiting = 0, reacked = 0, errors = {},
+            delivered = { { id = "i1", path = book, uuid = "u1", title = "B", authors = { "A" }, size = 1, acked = true } } })
+        T.ok(texts():find("1 new book", 1, true))
+        -- a timer is armed now that the device is paired
+        local timer = false
+        for _, s in ipairs(env.scheduled) do if s.s >= 60 then timer = true end end
+        T.ok(timer, "periodic timer armed")
+
+        -- opening the reader (a new plugin instance) keeps the armed timer
+        local before = #env.scheduled
+        p.new(getmetatable(p), { path = "tokindle.koplugin", ui = { menu = { registerToMainMenu = function() end } } })
+        T.eq(#env.scheduled, before, "no second timer")
+
+        -- events never raise and suspend stops the timer
+        p:onSuspend()
+        T.eq(#env.scheduled, 0)
+        p:onResume()
+        p:onNetworkConnected()
+        T.ok(#env.scheduled >= 2)
+        H.rmdir(env.home)
+        H.rmdir(env.settings_dir)
+    end)
+
+    T.it("a revoked token unpairs with a message; an outage does not", function()
+        local _, menu = load_plugin()
+        local items = menu.tokindle.sub_item_table_func()
+        find_item(items, "Pair this device").callback()
+        finish_child(1, { kind = "ok", device_code = "dc", user_code = "123456",
+            verify_url = "https://tokindle.in/connect?code=123456", interval = 5, expires_in = 600 })
+        for i, s in ipairs(env.scheduled) do if s.s == 5 then table.remove(env.scheduled, i).f() break end end
+        finish_child(2, { kind = "ok", state = "approved", token = "tok" })
+
+        items = menu.tokindle.sub_item_table_func()
+        find_item(items, "Check now").callback()
+        finish_child(3, { status = "transient", list_kind = "transient", error = "http_502" })
+        find_item(items, "Inbox:").callback()
+        T.ok(texts():find("Paired: yes", 1, true), "still paired after an outage")
+
+        env.scheduled = {}
+        items = menu.tokindle.sub_item_table_func()
+        find_item(items, "Check now").callback()
+        finish_child(4, { status = "revoked", list_kind = "revoked" })
+        T.ok(texts():find("This device was unpaired", 1, true))
+        find_item(items, "Inbox:").callback()
+        T.ok(texts():find("Paired: no", 1, true))
+    end)
+
+    T.it("a broken child result never raises in the UI", function()
+        local _, menu = load_plugin()
+        local items = menu.tokindle.sub_item_table_func()
+        find_item(items, "Pair this device").callback()
+        env.pipes[1] = "garbage"
+        env.done[1] = true
+        for i, s in ipairs(env.scheduled) do
+            if s.s == 1 then table.remove(env.scheduled, i).f() break end
+        end
+        T.ok(texts():find("Could not reach toKindle", 1, true))
+    end)
+end)
+
+T.describe("menu polish (E1-E3, P1-P8)", function()
+    local function fake_menu()
+        local m = { updates = 0 }
+        function m:updateItems() self.updates = self.updates + 1 end
+        return m
+    end
+    local function labels(items)
+        local out = {}
+        for i, it in ipairs(items) do out[i] = it.text or it.text_func() end
+        return out
+    end
+
+    T.it("rows are Status line, Check now, Pair/Unpair, Settings (P1, P2)", function()
+        local _, menu = load_plugin()
+        local items = menu.tokindle.sub_item_table_func()
+        local l = labels(items)
+        T.eq(#l, 4)
+        T.eq(l[1], "Inbox: not paired")
+        T.ok(items[1].separator and items[1].keep_menu_open)
+        T.eq(l[2], "Check now")
+        T.eq(l[3], "Pair this device")
+        T.ok(l[4]:find("^Settings"))
+    end)
+
+    T.it("labels follow the state on each render (P3, P4, P8)", function()
+        local _, menu = load_plugin()
+        local items = pair(menu)
+        local l = labels(items)
+        T.ok(l[1]:find("^Inbox: paired"))
+        T.eq(l[3], "Unpair")
+        T.ok(l[4]:find("^Settings: every %d+ min"))
+        T.ok(items[2].enabled_func())
+    end)
+
+    T.it("Unpair uses the verb on its confirm button (P3)", function()
+        local _, menu = load_plugin()
+        local items = pair(menu)
+        items[3].callback()
+        T.eq(env.shown[#env.shown].ok_text, "Unpair")
+    end)
+
+    T.it("an open menu is refreshed when pairing succeeds and when unpairing (E3, P4)", function()
+        local _, menu = load_plugin()
+        local items = menu.tokindle.sub_item_table_func()
+        local m = fake_menu()
+        items[3].callback(m)
+        finish_child(1, { kind = "ok", device_code = "dc", user_code = "123456",
+            verify_url = "https://tokindle.in/connect?code=123456", interval = 5, expires_in = 600 })
+        take(5).f()
+        finish_child(2, { kind = "ok", state = "approved", token = "tok" })
+        T.eq(m.updates, 1)
+        items[3].callback(m)
+        env.shown[#env.shown].ok_callback()
+        T.eq(m.updates, 2)
+    end)
+
+    T.it("a refused pairing also refreshes, and a closed menu is skipped", function()
+        local _, menu = load_plugin()
+        local items = menu.tokindle.sub_item_table_func()
+        local m = fake_menu()
+        items[3].callback(m)
+        finish_child(1, { kind = "ok", device_code = "dc", user_code = "123456",
+            verify_url = "https://tokindle.in/connect?code=123456", interval = 5, expires_in = 600 })
+        take(5).f()
+        finish_child(2, { kind = "ok", state = "denied" })
+        T.eq(m.updates, 1)
+        T.eq(package.loaded["ui/uimanager"].isWidgetShown, nil)
+        -- closed menu: its container is not in the window stack
+        package.loaded["ui/uimanager"].isWidgetShown = function() return false end
+        local closed = fake_menu()
+        closed.show_parent = {}
+        items[3].callback(closed)
+        finish_child(3, { kind = "ok", device_code = "dc", user_code = "123456",
+            verify_url = "https://tokindle.in/connect?code=123456", interval = 5, expires_in = 600 })
+        take(5).f()
+        finish_child(4, { kind = "ok", state = "denied" })
+        T.eq(closed.updates, 0)
+    end)
+
+    T.it("declining Pair again keeps no menu reference (P4)", function()
+        local _, menu = load_plugin()
+        local items = pair(menu)
+        local m = fake_menu()
+        local before = #env.child_fns
+        find_item(settings_of(items), "Pair again").callback(m)
+        -- confirm dismissed without OK: no job started, no menu kept or refreshed
+        T.eq(#env.child_fns, before)
+        T.eq(m.updates, 0)
+        items[3].callback() -- Unpair confirm; a later end must not touch m
+        T.eq(m.updates, 0)
+    end)
+
+    T.it("Check now refreshes the menu when the check ends (P4)", function()
+        local _, menu = load_plugin()
+        local items = pair(menu)
+        local m = fake_menu()
+        items[2].callback(m)
+        finish_child(#env.child_fns, { status = "ok", list_kind = "ok", waiting = 0, reacked = 0,
+            invalid = 0, held = 0, errors = {}, delivered = {} })
+        T.eq(m.updates, 1)
+    end)
+
+    T.it("Check now and Pair still go through runWhenOnline, which offers Wi-Fi (spec 11)", function()
+        local _, menu = load_plugin()
+        local items = pair(menu)
+        local n = #env.child_fns
+        env.online = false
+        items[2].callback()
+        T.eq(#env.child_fns, n, "waits for the Wi-Fi offer")
+        T.no(texts():find("Connect to Wi-Fi first", 1, true))
+        env.online = true
+        items[2].callback()
+        T.eq(#env.child_fns, n + 1)
+    end)
+
+    T.it("the QR is full screen, SimpleUI-safe, and closes with the pairing (E1, E2, P7)", function()
+        local _, menu = load_plugin()
+        local items = menu.tokindle.sub_item_table_func()
+        items[3].callback()
+        finish_child(1, { kind = "ok", device_code = "dc", user_code = "123456",
+            verify_url = "https://tokindle.in/connect?code=123456", interval = 5, expires_in = 600 })
+        local dialog = env.shown[#env.shown]
+        dialog.buttons[1][1].callback()
+        local qr = env.shown[#env.shown]
+        T.eq(qr.width, 1236)
+        T.eq(qr.height, 1648)
+        T.eq(qr._sui_keep_homescreen, true)
+        dialog.buttons[1][1].callback()
+        T.eq(env.shown[#env.shown], qr, "no second QR while one is open")
+        dialog.buttons[1][2].callback() -- Cancel
+        T.eq(env.closed, dialog)
+        T.ok(env.closed_all[qr], "the QR closed with the pairing")
+    end)
+
+    T.it("the QR can be opened again after the user tapped it away (I1)", function()
+        local _, menu = load_plugin()
+        local items = menu.tokindle.sub_item_table_func()
+        items[3].callback()
+        finish_child(1, { kind = "ok", device_code = "dc", user_code = "123456",
+            verify_url = "https://tokindle.in/connect?code=123456", interval = 5, expires_in = 600 })
+        local dialog = env.shown[#env.shown]
+        dialog.buttons[1][1].callback()
+        local qr = env.shown[#env.shown]
+        qr.dismiss_callback() -- QRMessage closing itself on a tap
+        dialog.buttons[1][1].callback()
+        local qr2 = env.shown[#env.shown]
+        T.ok(qr2 ~= qr, "a new QR")
+        T.eq(qr2.width, 1236)
+    end)
+
+    T.it("a pair_start failure refreshes the menu and lets go of it (I2)", function()
+        local _, menu = load_plugin()
+        local items = menu.tokindle.sub_item_table_func()
+        local m = fake_menu()
+        items[3].callback(m)
+        finish_child(1, { kind = "transient", error = "x" })
+        T.eq(m.updates, 1)
+        -- a later unrelated pairing end must not touch it again
+        items[3].callback()
+        finish_child(2, { kind = "transient", error = "x" })
+        T.eq(m.updates, 1)
+    end)
+
+    T.it("Pair again: the menu refreshes once the old pairing is revoked, even if pairing then fails (I2)", function()
+        local _, menu = load_plugin()
+        local items = pair(menu)
+        local m = fake_menu()
+        local before = #env.child_fns
+        find_item(settings_of(items), "Pair again").callback(m)
+        env.shown[#env.shown].ok_callback()
+        finish_child(before + 1, { kind = "ok" })      -- revoke done
+        T.ok(m.updates >= 1, "refreshed after the unpair")
+        finish_child(before + 2, { kind = "transient", error = "x" }) -- pair_start fails
+        T.eq(find_item(items, "Pair this device") ~= nil, true)
+    end)
+
+    T.it("a token that arrives after Cancel still refreshes the menu (M1)", function()
+        local _, menu = load_plugin()
+        local items = menu.tokindle.sub_item_table_func()
+        local m = fake_menu()
+        items[3].callback(m)
+        finish_child(1, { kind = "ok", device_code = "dc", user_code = "123456",
+            verify_url = "https://tokindle.in/connect?code=123456", interval = 5, expires_in = 600 })
+        take(5).f()
+        env.shown[#env.shown].buttons[1][2].callback() -- Cancel, poll in flight
+        local after_cancel = m.updates
+        finish_child(2, { kind = "ok", state = "approved", token = "tok" })
+        T.eq(m.updates, after_cancel + 1)
+        T.eq(items[3].text_func(), "Unpair")
+    end)
+
+    T.it("status line: neutral wording after a book error (M3)", function()
+        local _, menu = load_plugin()
+        env.reader_settings.inbox_dir = env.home
+        local items = pair(menu)
+        items[2].callback()
+        finish_child(#env.child_fns, { status = "ok", list_kind = "ok", waiting = 1, reacked = 0, invalid = 0, held = 0,
+            errors = { { id = "bad", sha256 = string.rep("c", 64), kind = "hash_mismatch", error = "x" } },
+            delivered = {} })
+        local label = items[1].text_func()
+        T.ok(label:find("^Inbox: paired"))
+        T.no(label:find("failed", 1, true))
+    end)
+
+    T.it("Check now: nothing is kept when the Wi-Fi prompt is declined (M4)", function()
+        local _, menu = load_plugin()
+        local items = pair(menu)
+        local m = fake_menu()
+        env.online = false
+        items[2].callback(m)
+        env.online = true
+        items[2].callback()
+        finish_child(#env.child_fns, { status = "ok", list_kind = "ok", waiting = 0, reacked = 0,
+            invalid = 0, held = 0, errors = {}, delivered = {} })
+        T.eq(m.updates, 0, "the declined menu is not touched")
+    end)
+
+    T.it("the Pair again confirm button says Pair again (M7)", function()
+        local _, menu = load_plugin()
+        local items = pair(menu)
+        find_item(settings_of(items), "Pair again").callback()
+        T.eq(env.shown[#env.shown].ok_text, "Pair again")
+    end)
+
+    T.it("help text on the non-obvious rows (P5)", function()
+        local _, menu = load_plugin()
+        local items = menu.tokindle.sub_item_table_func()
+        for i = 1, 4 do
+            T.ok(items[i].help_text or items[i].help_text_func, "row " .. i)
+        end
+    end)
+end)
