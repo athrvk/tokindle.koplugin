@@ -2,18 +2,29 @@
 --[[--
 One-tap update of this plugin from its GitHub releases (design
 koreader-update-design.md). Pure Lua: the network, the file system, the
-hasher and the zip reader are injected, so the specs run with fakes.
+hasher and the zip reader are injected, so the specs run with fakes. The
+KOReader adapters for them live in updateio.lua.
 
 - Check: GET the latest release of athrvk/tokindle.koplugin (no token, no
   device name). Drafts, pre-releases and tags that are not vX.Y.Z are never
   offered. The asset must be "tokindle.koplugin-X.Y.Z.zip" at the pinned
   GitHub download address, with a sha256 digest.
-- Install (in the background subprocess): download (GitHub answers with a
-  redirect to its asset host; only https GitHub hosts are followed), check
-  the size and the sha256, check every zip entry, check that the zip's
-  _meta.lua version equals the tag, unpack into "<live>.new", then swap:
-  live -> .old, .new -> live, delete .old. If the second rename fails, .old
-  is moved back. Any failure leaves the running version in place.
+- Install (run_child, in the background subprocess): ask GitHub again and
+  go on only if the same release is still the latest (a pulled release is
+  never installed); download (GitHub answers with a redirect to its asset
+  host; only https GitHub hosts are followed); check the size, the sha256
+  of the stream and of the file on disk, and the zip signature; check
+  every zip entry and the zip's _meta.lua version; unpack into
+  "<live>.update-new"; read every file back and compile each .lua; sync;
+  swap: live -> .update-old, .update-new -> live, sync, delete .update-old.
+  If the second rename fails, .update-old is moved back. The parent is
+  checked before the unpack and before the swap. Any failure leaves the
+  running version in place.
+- A crash between the two renames leaves no live folder, and KOReader then
+  loads no toKindle code at all, so nothing can restore it at the next
+  start: the plugin must be installed again by hand. The window is two
+  renames and a sync. Within the same session the parent repairs it
+  (after_failure).
 
 fs = {
   kind(path)        -> "directory" | "file" | "link" | nil (does not follow links)
@@ -21,9 +32,11 @@ fs = {
   exists(path)      -> bool
   list(dir)         -> names (no "." or "..")
   mkdir(path)       -> true | nil, err
-  write(path, data) -> true | nil, err
+  write(path, data) -> true | nil, err   (flushed, synced and closed)
+  read(path)        -> data | nil, err
   rename(a, b)      -> true | nil, err
   remove(path)      -> true | nil, err   (a file, a link or an empty folder)
+  sync()            -> flushes everything to storage (optional)
 }
 archive = { open(path) -> reader | nil, err }
 reader  = { entries() -> { {path, mode, size} } | nil, err;
@@ -37,14 +50,20 @@ local M = {}
 M.API_URL = "https://api.github.com/repos/athrvk/tokindle.koplugin/releases/latest"
 M.DOWNLOAD_PREFIX = "https://github.com/athrvk/tokindle.koplugin/releases/download/"
 M.ROOT = "tokindle.koplugin"
+-- Names only this plugin creates (a user's own ".old" backup is left alone).
+M.NEW_SUFFIX = ".update-new"
+M.OLD_SUFFIX = ".update-old"
 
 M.CHECK_EVERY = 24 * 3600     -- automatic checks: at most once a day
 M.SNOOZE = 7 * 24 * 3600      -- "Not now": quiet for 7 days for that version
 M.MAX_JSON = 512 * 1024       -- the release answer (notes included)
 M.MAX_ZIP = 5 * 1024 * 1024   -- the release zip is about 160 KB
 M.MAX_ENTRIES = 200
-M.MAX_UNPACKED = 20 * 1024 * 1024
+M.MAX_UNPACKED = 8 * 1024 * 1024
 M.MAX_REDIRECTS = 3
+M.LOCK_FRESH = 15 * 60        -- an install lock younger than this is live
+M.ZIP_MAGIC = "PK\3\4"
+M.READ_CHUNK = 64 * 1024
 
 local function nn(v, null)
     if v == nil or (null ~= nil and v == null) then
@@ -97,21 +116,22 @@ function M.url_allowed(url)
         and not rest:find("//", 1, true)
 end
 
---- Where GitHub may redirect the download: https on github.com or a
--- *.githubusercontent.com host, default port, no user info. The file is
--- checked against the release digest afterwards anyway.
+--- Where GitHub may redirect the download: https, default port, no user
+-- info, and a host that is exactly github.com or ends in
+-- .githubusercontent.com (letters, digits, dots and hyphens only). The
+-- file is checked against the release digest afterwards anyway.
 function M.redirect_allowed(url)
-    if type(url) ~= "string" or url:find("[%s%c]") then
+    if type(url) ~= "string" then
         return false
     end
     local host = url:match("^https://([^/?#]+)")
-    if not host or host:find("[@:]") then
+    if not host or not host:match("^[%w%.%-]+$") then
         return false
     end
     host = host:lower()
     local suffix = ".githubusercontent.com"
     return host == "github.com"
-        or (#host > #suffix and host:sub(-#suffix) == suffix)
+        or (#host > #suffix and host:sub(-#suffix) == suffix and host:sub(1, 1) ~= ".")
 end
 
 ---------------------------------------------------------------- release answer
@@ -228,7 +248,8 @@ end
 
 --- Checks every entry before anything is written. Returns the list of
 -- files { path, rel, size } (rel: the path inside the plugin folder), or
--- nil and a reason.
+-- nil and a reason. Names are allow-listed: letters, digits, ".", "_",
+-- "-" and "/" only, and no part may end in a dot.
 function M.check_entries(entries, root)
     root = root or M.ROOT
     if type(entries) ~= "table" then
@@ -245,8 +266,8 @@ function M.check_entries(entries, root)
         if type(p) ~= "string" or #p == 0 or #p > 255 then
             return nil, "bad entry name"
         end
-        if p:find("[%c\\:]") then
-            return nil, "bad entry name: " .. p:gsub("%c", "?")
+        if not p:match("^[%w%._%-/]+$") then
+            return nil, "bad entry name: " .. p:gsub("[^%w%._%-/]", "?")
         end
         if p:sub(1, 1) == "/" then
             return nil, "absolute path: " .. p
@@ -266,7 +287,7 @@ function M.check_entries(entries, root)
                 return nil, "bad entry name: " .. p
             end
             for comp in (rel .. "/"):gmatch("([^/]*)/") do
-                if comp == "" or comp == "." or comp == ".." then
+                if comp == "" or comp:sub(-1) == "." then
                     return nil, "bad path: " .. p
                 end
             end
@@ -279,6 +300,11 @@ function M.check_entries(entries, root)
                 local size = tonumber(e.size)
                 if not size or size < 0 or size ~= math.floor(size) then
                     return nil, "bad size: " .. p
+                end
+                if size == 0 then
+                    -- no release file is empty; a 0 can also mean "size
+                    -- unknown" (a zip written as a stream)
+                    return nil, "empty file: " .. p
                 end
                 total = total + size
                 if total > M.MAX_UNPACKED then
@@ -345,6 +371,7 @@ local function unpack_with(ctx, reader, dest, want_version)
     if not ok then
         return nil, "cannot create " .. dest .. ": " .. tostring(err)
     end
+    local written = {}
     for _, f in ipairs(files) do
         if ctx.heartbeat then
             ctx.heartbeat()
@@ -352,8 +379,6 @@ local function unpack_with(ctx, reader, dest, want_version)
         local data, rerr
         if f.path == meta_path then
             data = meta
-        elseif f.size == 0 then
-            data = ""
         else
             data, rerr = reader.read(f.path)
         end
@@ -371,12 +396,14 @@ local function unpack_with(ctx, reader, dest, want_version)
         if not ok then
             return nil, "cannot write " .. f.rel .. ": " .. tostring(err)
         end
+        written[#written + 1] = { rel = f.rel, data = data }
     end
-    return true
+    return true, written
 end
 
 --- Unpacks the plugin folder of the zip into `dest` (which must not exist).
--- Everything is checked before the first write.
+-- Everything is checked before the first write. Returns true, written
+-- ({ {rel, data} }) or nil, err.
 function M.unpack(ctx, zip_path, dest, want_version)
     if ctx.fs.exists(dest) then
         return nil, "destination exists"
@@ -393,6 +420,45 @@ function M.unpack(ctx, zip_path, dest, want_version)
     return a, b
 end
 
+local function count_files(fs, dir)
+    local n = 0
+    for _, name in ipairs(fs.list(dir) or {}) do
+        local p = dir .. "/" .. name
+        local kind = fs.kind(p)
+        if kind == "directory" then
+            n = n + count_files(fs, p)
+        else
+            n = n + 1
+        end
+    end
+    return n
+end
+
+--- Right before the swap: the folder holds exactly the written files,
+-- each reads back byte for byte, and each .lua compiles (ctx.compile,
+-- which never runs the code). Catches a short write on a full disk and a
+-- folder changed under us.
+function M.verify(ctx, dest, written)
+    local fs = ctx.fs
+    if count_files(fs, dest) ~= #written then
+        return nil, "unexpected files in " .. dest
+    end
+    for _, w in ipairs(written) do
+        local path = dest .. "/" .. w.rel
+        local data = fs.read(path)
+        if data ~= w.data then
+            return nil, "file did not read back: " .. w.rel
+        end
+        if ctx.compile and w.rel:match("%.lua$") then
+            local ok, err = ctx.compile(path)
+            if not ok then
+                return nil, "does not compile: " .. w.rel .. ": " .. tostring(err)
+            end
+        end
+    end
+    return true
+end
+
 ---------------------------------------------------------------- folders
 
 --- { live, new, old } for the live plugin folder (relative paths and "//"
@@ -405,7 +471,7 @@ function M.paths(live)
     if live == "" or live == "." then
         return nil
     end
-    return { live = live, new = live .. ".new", old = live .. ".old" }
+    return { live = live, new = live .. M.NEW_SUFFIX, old = live .. M.OLD_SUFFIX }
 end
 
 --- Deletes a file or a folder tree. A link is removed, never followed.
@@ -425,8 +491,14 @@ function M.remove_tree(fs, path)
     return fs.remove(path)
 end
 
---- live -> .old, .new -> live, delete .old. Returns true, or nil, err,
--- broken (true when even moving .old back failed).
+local function sync(fs)
+    if fs.sync then
+        pcall(fs.sync)
+    end
+end
+
+--- live -> old, new -> live, sync, delete old. Returns true, or nil, err,
+-- broken (true when even moving old back failed).
 function M.swap(fs, live)
     local p = M.paths(live)
     if not p then
@@ -456,13 +528,15 @@ function M.swap(fs, live)
         end
         return nil, "cannot put the new version in place: " .. tostring(err)
     end
-    -- a leftover .old is cleaned up at the next start
+    -- both renames on storage before the old version goes
+    sync(fs)
+    -- a leftover old folder is cleaned up at the next start
     M.remove_tree(fs, p.old)
     return true
 end
 
---- After a crash or a stopped install: puts .old back if the live folder
--- is missing, then deletes leftover .new and .old folders.
+--- Puts old back if the live folder is missing, then deletes leftover
+-- new and old folders.
 function M.recover(fs, live)
     local r = {}
     local p = M.paths(live)
@@ -483,6 +557,39 @@ function M.recover(fs, live)
         end
     end
     return r
+end
+
+--- An install lock (the time it was taken, as text) that is still live.
+function M.lock_fresh(text, now)
+    local t = tonumber(text)
+    return t ~= nil and t <= now + 60 and now - t < M.LOCK_FRESH
+end
+
+--- At program start: leftovers of a crashed install, unless an install
+-- child (from before a KOReader restart) may still be working.
+function M.startup_cleanup(fs, live, lock_text, now)
+    if M.lock_fresh(lock_text, now) then
+        return { skipped = true }
+    end
+    return M.recover(fs, live)
+end
+
+--- In the UI process after an install that did not report success (it
+-- failed, or its child was killed): repair the folders, then say what is
+-- really on disk. Returns "installed" (the live folder holds `want`, so
+-- the swap went through), "kept" (the running version is in place) or
+-- "missing" (no live plugin folder: install again by hand).
+function M.after_failure(fs, live, want, current)
+    local r = M.recover(fs, live)
+    local p = M.paths(live)
+    if not p or not fs.is_dir(p.live) then
+        return "missing", r
+    end
+    local got = M.meta_version(fs.read(p.live .. "/_meta.lua"))
+    if got and got == want and got ~= current then
+        return "installed", r
+    end
+    return "kept", r
 end
 
 ---------------------------------------------------------------- network
@@ -525,10 +632,31 @@ function M.fetch_release(ctx)
     return { status = "ok", release = rel }
 end
 
+--- sha256 of a file on disk, and its first bytes. Returns hex, head.
+local function hash_file(ctx, path)
+    local f = ctx.open(path, "rb")
+    if not f then
+        return nil
+    end
+    local hasher = ctx.new_hasher()
+    local head
+    while true do
+        local chunk = f:read(M.READ_CHUNK)
+        if not chunk then
+            break
+        end
+        head = head or chunk:sub(1, #M.ZIP_MAGIC)
+        hasher.update(chunk)
+    end
+    f:close()
+    return hasher.hex(), head
+end
+
 local REDIRECT = { [301] = true, [302] = true, [303] = true, [307] = true, [308] = true }
 
---- Downloads the release zip to `path` and checks its size and sha256.
--- ctx = { transport, new_hasher(), open(path) -> file, remove(path),
+--- Downloads the release zip to `path` and checks its size, the sha256 of
+-- the bytes received and of the file on disk, and the zip signature.
+-- ctx = { transport, new_hasher(), open(path, mode) -> file, remove(path),
 --         alive() (optional), heartbeat() (optional) }
 -- Returns true, or nil, kind, err.
 function M.download(ctx, rel, path)
@@ -551,7 +679,7 @@ function M.download(ctx, rel, path)
                 if c ~= 200 then
                     return api.capped_sink({}, 64 * 1024)
                 end
-                fh = ctx.open(path)
+                fh = ctx.open(path, "wb")
                 if not fh then
                     stop("write", "cannot write the download")
                     return function() return nil, sink_err end
@@ -580,7 +708,10 @@ function M.download(ctx, rel, path)
             end,
         })
         if fh then
-            pcall(fh.close, fh)
+            local cok, cres, cerr = pcall(fh.close, fh)
+            if not sink_err and (not cok or not cres) then
+                stop("write", "write failed: " .. tostring(cok and cerr or cres))
+            end
         end
         if sink_err then
             ctx.remove(path)
@@ -598,6 +729,16 @@ function M.download(ctx, rel, path)
             if hasher.hex() ~= rel.sha256 then
                 ctx.remove(path)
                 return nil, "digest", "file check failed"
+            end
+            -- the bytes on disk are what gets unpacked: check those too
+            local disk, head = hash_file(ctx, path)
+            if disk ~= rel.sha256 then
+                ctx.remove(path)
+                return nil, "digest", "file check failed on disk"
+            end
+            if head ~= M.ZIP_MAGIC then
+                ctx.remove(path)
+                return nil, "zip", "not a zip file"
             end
             return true
         elseif REDIRECT[code] then
@@ -617,13 +758,16 @@ end
 
 --- The whole install, in the background subprocess.
 -- ctx = download ctx + { fs, archive, live, zip_path, remove_zip(path),
---   download (optional, defaults to M.download) }
+--   compile(path) (optional), download (optional, defaults to M.download) }
 -- Returns { status = "ok", version } or { status = "failed", kind, error }.
--- kind "broken": the live folder could not be put back (see recover()).
+-- kind "broken": the live folder could not be put back (see after_failure).
 function M.install(ctx, rel)
     local fs = ctx.fs
     local function failed(kind, err)
         return { status = "failed", kind = kind, error = tostring(err or kind) }
+    end
+    local function parent_gone()
+        return ctx.alive and not ctx.alive()
     end
     if not M.valid_release(rel) then
         return failed("url", "release not accepted")
@@ -639,11 +783,26 @@ function M.install(ctx, rel)
         ctx.remove_zip(ctx.zip_path)
         return failed(kind or "download", err)
     end
-    ok, err = M.unpack(ctx, ctx.zip_path, p.new, rel.version)
+    if parent_gone() then
+        ctx.remove_zip(ctx.zip_path)
+        return failed("aborted", "KOReader stopped")
+    end
+    local written
+    ok, written = M.unpack(ctx, ctx.zip_path, p.new, rel.version)
     ctx.remove_zip(ctx.zip_path)
     if not ok then
         M.remove_tree(fs, p.new)
-        return failed("zip", err)
+        return failed("zip", written)
+    end
+    ok, err = M.verify(ctx, p.new, written)
+    if not ok then
+        M.remove_tree(fs, p.new)
+        return failed("verify", err)
+    end
+    sync(fs)
+    if parent_gone() then
+        M.remove_tree(fs, p.new)
+        return failed("aborted", "KOReader stopped")
     end
     local broken
     ok, err, broken = M.swap(fs, ctx.live)
@@ -654,6 +813,50 @@ function M.install(ctx, rel)
         return failed(broken and "broken" or "swap", err)
     end
     return { status = "ok", version = rel.version }
+end
+
+--- The background task. snap = { what = "check" | "install", release,
+-- live, zip_path, lock_path }. deps = { transport, json, current, fs,
+-- archive (nil when KOReader has no ffi/archiver), archive_err, new_hasher,
+-- open, alive, heartbeat, compile, now() }.
+function M.run_child(snap, deps)
+    local check = { transport = deps.transport, json = deps.json, current = deps.current }
+    if snap.what == "check" then
+        return M.fetch_release(check)
+    end
+    if not deps.archive then
+        return { status = "failed", kind = "unzip", error = "no zip support: " .. tostring(deps.archive_err) }
+    end
+    -- is this release still the latest? (a pulled release is never installed)
+    local latest = M.fetch_release(check)
+    if latest.status ~= "ok" then
+        return { status = "failed", kind = latest.status, error = latest.error }
+    end
+    local want, got = snap.release, latest.release
+    if type(want) ~= "table" or type(got) ~= "table" or got.tag ~= want.tag or got.sha256 ~= want.sha256 then
+        return { status = "failed", kind = "withdrawn", error = "no longer the latest release" }
+    end
+    local fs = deps.fs
+    local now = deps.now or os.time
+    if snap.lock_path then
+        fs.write(snap.lock_path, tostring(now()))
+    end
+    local ctx = {}
+    for k, v in pairs(deps) do
+        ctx[k] = v
+    end
+    ctx.live = snap.live
+    ctx.zip_path = snap.zip_path
+    ctx.remove = function(path) fs.remove(path) end
+    ctx.remove_zip = ctx.remove
+    local ok, res = pcall(M.install, ctx, got)
+    if snap.lock_path then
+        fs.remove(snap.lock_path)
+    end
+    if not ok then
+        return { status = "failed", kind = "error", error = tostring(res) }
+    end
+    return res
 end
 
 return M

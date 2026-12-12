@@ -50,19 +50,26 @@ local function fake_fs()
         fs.nodes[p] = { kind = "directory" }
         return true
     end
+    fs.short_write = {} -- path -> true: says ok but keeps only half (a full disk at flush)
+    fs.log = {}
     function fs.write(p, data)
         if fs.fail_write[p] or not fs.is_dir(parent(p)) then return nil, "write failed" end
+        if fs.short_write[p] then data = data:sub(1, math.floor(#data / 2)) end
         fs.nodes[p] = { kind = "file", data = data }
+        if fs.on_write then fs.on_write(p) end
         return true
     end
+    function fs.sync() fs.log[#fs.log + 1] = "sync" end
     function fs.remove(p)
         if not fs.nodes[p] then return nil, "no such file" end
         if fs.is_dir(p) and #fs.list(p) > 0 then return nil, "not empty" end
         fs.nodes[p] = nil
+        fs.log[#fs.log + 1] = "remove " .. p
         return true
     end
     function fs.rename(a, b)
         fs.renames[#fs.renames + 1] = a .. " -> " .. b
+        fs.log[#fs.log + 1] = "rename " .. a .. " -> " .. b
         if fs.fail_rename[a] then return nil, "rename failed" end
         if not fs.nodes[a] or fs.nodes[b] then return nil, "rename failed" end
         local moved = {}
@@ -374,21 +381,21 @@ T.describe("unpack", function()
     T.it("writes the files under the new folder, without the root name", function()
         local fs = fake_fs()
         local arc = fake_archive(good_entries())
-        local ok, err = update.unpack({ fs = fs, archive = arc }, "/s/u.zip", "/p/tokindle.koplugin.new", "0.2.0")
+        local ok, err = update.unpack({ fs = fs, archive = arc }, "/s/u.zip", "/p/tokindle.koplugin.update-new", "0.2.0")
         T.ok(ok, err)
-        T.eq(fs.read("/p/tokindle.koplugin.new/main.lua"), "main new")
-        T.eq(fs.read("/p/tokindle.koplugin.new/tokindle/api.lua"), "api new")
-        T.eq(fs.read("/p/tokindle.koplugin.new/LICENSE"), "agpl")
+        T.eq(fs.read("/p/tokindle.koplugin.update-new/main.lua"), "main new")
+        T.eq(fs.read("/p/tokindle.koplugin.update-new/tokindle/api.lua"), "api new")
+        T.eq(fs.read("/p/tokindle.koplugin.update-new/LICENSE"), "agpl")
         T.eq(arc.reads[1], "tokindle.koplugin/_meta.lua", "the version is checked first")
         T.ok(arc.closed)
     end)
     T.it("refuses a zip whose _meta.lua version is not the tag, before writing", function()
         local fs = fake_fs()
         local ok, err = update.unpack({ fs = fs, archive = fake_archive(good_entries("0.1.9")) },
-            "/s/u.zip", "/p/tokindle.koplugin.new", "0.2.0")
+            "/s/u.zip", "/p/tokindle.koplugin.update-new", "0.2.0")
         T.no(ok)
         T.ok(err:find("version"), err)
-        T.no(fs.exists("/p/tokindle.koplugin.new"))
+        T.no(fs.exists("/p/tokindle.koplugin.update-new"))
     end)
     T.it("refuses a bad layout before writing anything", function()
         local fs = fake_fs()
@@ -424,8 +431,8 @@ T.describe("paths", function()
     T.it("builds .new and .old next to the live folder", function()
         local p = update.paths("plugins/tokindle.koplugin")
         T.eq(p.live, "plugins/tokindle.koplugin")
-        T.eq(p.new, "plugins/tokindle.koplugin.new")
-        T.eq(p.old, "plugins/tokindle.koplugin.old")
+        T.eq(p.new, "plugins/tokindle.koplugin.update-new")
+        T.eq(p.old, "plugins/tokindle.koplugin.update-old")
         T.eq(update.paths("/mnt/us/koreader/plugins//tokindle.koplugin/").live, "/mnt/us/koreader/plugins/tokindle.koplugin")
         T.eq(update.paths(nil), nil)
         T.eq(update.paths("/"), nil)
@@ -437,16 +444,16 @@ T.describe("swap", function()
     T.it("puts the new folder live and deletes the old one", function()
         local fs = fake_fs()
         plugin_tree(fs, LIVE, "0.1.1")
-        plugin_tree(fs, LIVE .. ".new", "0.2.0")
+        plugin_tree(fs, LIVE .. ".update-new", "0.2.0")
         T.ok(update.swap(fs, LIVE))
         T.eq(fs.read(LIVE .. "/main.lua"), "main 0.2.0")
-        T.no(fs.exists(LIVE .. ".new"))
-        T.no(fs.exists(LIVE .. ".old"))
+        T.no(fs.exists(LIVE .. ".update-new"))
+        T.no(fs.exists(LIVE .. ".update-old"))
     end)
     T.it("leaves everything alone if the first rename fails", function()
         local fs = fake_fs()
         plugin_tree(fs, LIVE, "0.1.1")
-        plugin_tree(fs, LIVE .. ".new", "0.2.0")
+        plugin_tree(fs, LIVE .. ".update-new", "0.2.0")
         fs.fail_rename[LIVE] = true
         local ok = update.swap(fs, LIVE)
         T.no(ok)
@@ -455,23 +462,23 @@ T.describe("swap", function()
     T.it("moves .old back if the second rename fails", function()
         local fs = fake_fs()
         plugin_tree(fs, LIVE, "0.1.1")
-        plugin_tree(fs, LIVE .. ".new", "0.2.0")
-        fs.fail_rename[LIVE .. ".new"] = true
+        plugin_tree(fs, LIVE .. ".update-new", "0.2.0")
+        fs.fail_rename[LIVE .. ".update-new"] = true
         local ok, err, broken = update.swap(fs, LIVE)
         T.no(ok)
         T.no(broken)
         T.ok(err)
         T.eq(fs.read(LIVE .. "/main.lua"), "main 0.1.1")
-        T.no(fs.exists(LIVE .. ".old"))
+        T.no(fs.exists(LIVE .. ".update-old"))
     end)
     T.it("says so when even the rollback fails", function()
         local fs = fake_fs()
         plugin_tree(fs, LIVE, "0.1.1")
-        plugin_tree(fs, LIVE .. ".new", "0.2.0")
-        fs.fail_rename[LIVE .. ".new"] = true
+        plugin_tree(fs, LIVE .. ".update-new", "0.2.0")
+        fs.fail_rename[LIVE .. ".update-new"] = true
         local real = fs.rename
         fs.rename = function(a, b)
-            if a == LIVE .. ".old" then return nil, "io error" end
+            if a == LIVE .. ".update-old" then return nil, "io error" end
             return real(a, b)
         end
         local ok, _, broken = update.swap(fs, LIVE)
@@ -481,11 +488,11 @@ T.describe("swap", function()
     T.it("clears a stale .old first", function()
         local fs = fake_fs()
         plugin_tree(fs, LIVE, "0.1.1")
-        plugin_tree(fs, LIVE .. ".new", "0.2.0")
-        plugin_tree(fs, LIVE .. ".old", "0.0.9")
+        plugin_tree(fs, LIVE .. ".update-new", "0.2.0")
+        plugin_tree(fs, LIVE .. ".update-old", "0.0.9")
         T.ok(update.swap(fs, LIVE))
         T.eq(fs.read(LIVE .. "/main.lua"), "main 0.2.0")
-        T.no(fs.exists(LIVE .. ".old"))
+        T.no(fs.exists(LIVE .. ".update-old"))
     end)
     T.it("needs a .new folder", function()
         local fs = fake_fs()
@@ -500,23 +507,23 @@ T.describe("recover", function()
     T.it("deletes leftover .new and .old next to a live folder", function()
         local fs = fake_fs()
         plugin_tree(fs, LIVE, "0.2.0")
-        plugin_tree(fs, LIVE .. ".new", "0.2.1")
-        plugin_tree(fs, LIVE .. ".old", "0.1.1")
+        plugin_tree(fs, LIVE .. ".update-new", "0.2.1")
+        plugin_tree(fs, LIVE .. ".update-old", "0.1.1")
         local r = update.recover(fs, LIVE)
         T.ok(r.removed_new)
         T.ok(r.removed_old)
-        T.no(fs.exists(LIVE .. ".new"))
-        T.no(fs.exists(LIVE .. ".old"))
+        T.no(fs.exists(LIVE .. ".update-new"))
+        T.no(fs.exists(LIVE .. ".update-old"))
         T.eq(fs.read(LIVE .. "/main.lua"), "main 0.2.0")
     end)
     T.it("restores .old when the live folder is missing", function()
         local fs = fake_fs()
-        plugin_tree(fs, LIVE .. ".new", "0.2.0")
-        plugin_tree(fs, LIVE .. ".old", "0.1.1")
+        plugin_tree(fs, LIVE .. ".update-new", "0.2.0")
+        plugin_tree(fs, LIVE .. ".update-old", "0.1.1")
         local r = update.recover(fs, LIVE)
         T.ok(r.restored)
         T.eq(fs.read(LIVE .. "/main.lua"), "main 0.1.1")
-        T.no(fs.exists(LIVE .. ".new"))
+        T.no(fs.exists(LIVE .. ".update-new"))
     end)
     T.it("does nothing when all is in order", function()
         local fs = fake_fs()
@@ -601,14 +608,14 @@ T.describe("download", function()
             new_hasher = H.fake_hasher,
             alive = function() return true end,
             heartbeat = function() end,
-            open = function() return io.open(path, "wb") end,
+            open = function(_, mode) return io.open(path, mode) end,
             remove = function() os.remove(path) end,
         }
     end
     T.it("follows GitHub's redirect and checks the sha256", function()
         local dir = H.tmpdir()
         local path = dir .. "/u.zip"
-        local body = string.rep("zipdata", 50)
+        local body = "PK\3\4" .. string.rep("zipdata", 50)
         local transport, calls = fake_transport({
             [URL] = { code = 302, headers = { location = CDN }, body = "moved" },
             [CDN] = { code = 200, body = body },
@@ -623,7 +630,7 @@ T.describe("download", function()
     T.it("a digest mismatch deletes the file", function()
         local dir = H.tmpdir()
         local path = dir .. "/u.zip"
-        local body = "zipdata"
+        local body = "PK\3\4zipdata"
         local rel = rel_for(body)
         rel.sha256 = string.rep("0", 64)
         local transport = fake_transport({ [URL] = { code = 200, body = body } })
@@ -723,8 +730,8 @@ T.describe("install", function()
         T.eq(r.status, "ok", r.error)
         T.eq(r.version, "0.2.0")
         T.eq(fs.read(LIVE .. "/main.lua"), "main new")
-        T.no(fs.exists(LIVE .. ".new"))
-        T.no(fs.exists(LIVE .. ".old"))
+        T.no(fs.exists(LIVE .. ".update-new"))
+        T.no(fs.exists(LIVE .. ".update-old"))
     end)
     T.it("a failed download keeps the old version", function()
         local c, fs, rel = setup({ download = function() return nil, "digest", "file check failed" end })
@@ -740,29 +747,29 @@ T.describe("install", function()
         T.eq(r.status, "failed")
         T.eq(r.kind, "zip")
         T.eq(fs.read(LIVE .. "/main.lua"), "main 0.1.1")
-        T.no(fs.exists(LIVE .. ".new"))
+        T.no(fs.exists(LIVE .. ".update-new"))
     end)
     T.it("a write failure while unpacking keeps the old version and leaves no .new", function()
         local c, fs, rel = setup()
-        fs.fail_write[LIVE .. ".new/tokindle/api.lua"] = true
+        fs.fail_write[LIVE .. ".update-new/tokindle/api.lua"] = true
         local r = update.install(c, rel)
         T.eq(r.status, "failed")
         T.eq(fs.read(LIVE .. "/main.lua"), "main 0.1.1")
-        T.no(fs.exists(LIVE .. ".new"))
+        T.no(fs.exists(LIVE .. ".update-new"))
     end)
     T.it("a failed swap rolls back", function()
         local c, fs, rel = setup()
-        fs.fail_rename[LIVE .. ".new"] = true
+        fs.fail_rename[LIVE .. ".update-new"] = true
         local r = update.install(c, rel)
         T.eq(r.status, "failed")
         T.eq(r.kind, "swap")
         T.eq(fs.read(LIVE .. "/main.lua"), "main 0.1.1")
-        T.no(fs.exists(LIVE .. ".new"))
-        T.no(fs.exists(LIVE .. ".old"))
+        T.no(fs.exists(LIVE .. ".update-new"))
+        T.no(fs.exists(LIVE .. ".update-old"))
     end)
     T.it("clears leftovers from an earlier crash first", function()
         local c, fs, rel = setup()
-        plugin_tree(fs, LIVE .. ".new", "junk")
+        plugin_tree(fs, LIVE .. ".update-new", "junk")
         local r = update.install(c, rel)
         T.eq(r.status, "ok", r.error)
         T.eq(fs.read(LIVE .. "/main.lua"), "main new")
@@ -773,5 +780,308 @@ T.describe("install", function()
             size = 1, sha256 = SHA })
         T.eq(r.status, "failed")
         T.eq(fs.read(LIVE .. "/main.lua"), "main 0.1.1")
+    end)
+end)
+
+---------------------------------------------------------------- review round 1
+
+T.describe("round 1: names, hosts and archives", function()
+    local function two()
+        return { { path = "tokindle.koplugin/_meta.lua", mode = "file", size = 1 },
+                 { path = "tokindle.koplugin/main.lua", mode = "file", size = 1 } }
+    end
+    T.it("entry names are allow-listed (M4)", function()
+        for _, bad in ipairs({ "tokindle.koplugin/a b.lua", "tokindle.koplugin/a.", "tokindle.koplugin/dir./x.lua",
+            "tokindle.koplugin/a*.lua", "tokindle.koplugin/\195\169.lua", 'tokindle.koplugin/a"b',
+            "tokindle.koplugin/a|b", "tokindle.koplugin/a?b" }) do
+            local l = two()
+            l[3] = { path = bad, mode = "file", size = 1 }
+            T.eq(update.check_entries(l), nil, bad)
+        end
+        local l = two()
+        l[3] = { path = "tokindle.koplugin/tokindle/a_b-c.lua", mode = "file", size = 1 }
+        T.ok(update.check_entries(l))
+    end)
+    T.it("a zero-size file is refused (M3)", function()
+        local l = two()
+        l[3] = { path = "tokindle.koplugin/empty.lua", mode = "file", size = 0 }
+        T.eq(update.check_entries(l), nil)
+    end)
+    T.it("redirect hosts: exact github.com or *.githubusercontent.com only (M2)", function()
+        T.no(update.redirect_allowed("https://evil.com\\.githubusercontent.com/x"))
+        T.no(update.redirect_allowed("https://evil.com%2F.githubusercontent.com/x"))
+        T.no(update.redirect_allowed("https://.githubusercontent.com/x"))
+        T.no(update.redirect_allowed("https://a_b.githubusercontent.com/x"))
+        T.no(update.redirect_allowed("//objects.githubusercontent.com/x"), "relative")
+        T.no(update.redirect_allowed("https://objects.githubusercontent.com:443/x"), "port")
+        T.no(update.redirect_allowed("https://api.github.com/x"))
+        T.no(update.redirect_allowed("https://github.com.evil.io/x"))
+        T.ok(update.redirect_allowed("https://OBJECTS.GitHubUserContent.com/x"), "case")
+        T.ok(update.redirect_allowed("https://GitHub.com/x"))
+    end)
+end)
+
+T.describe("round 1: download checks the file on disk (M1, M3)", function()
+    local function dctx(transport, path, over)
+        local c = { transport = transport, new_hasher = H.fake_hasher, alive = function() return true end,
+            heartbeat = function() end, open = function(_, mode) return io.open(path, mode) end,
+            remove = function() os.remove(path) end }
+        for k, v in pairs(over or {}) do c[k] = v end
+        return c
+    end
+    T.it("a file that changed on disk fails the digest", function()
+        local dir = H.tmpdir()
+        local path, other = dir .. "/u.zip", dir .. "/other"
+        local body = "PK\3\4good"
+        H.write(other, "PK\3\4bad!")
+        local transport = fake_transport({ [URL] = { code = 200, body = body } })
+        local ok, kind = update.download(dctx(transport, path, {
+            open = function(_, mode) return io.open(mode == "rb" and other or path, mode) end,
+        }), rel_for(body), path)
+        T.no(ok)
+        T.eq(kind, "digest")
+        T.no(H.exists(path))
+        H.rmdir(dir)
+    end)
+    T.it("a file that is not a zip is refused", function()
+        local dir = H.tmpdir()
+        local path = dir .. "/u.zip"
+        local body = "not a zip file"
+        local transport = fake_transport({ [URL] = { code = 200, body = body } })
+        local ok, kind = update.download(dctx(transport, path), rel_for(body), path)
+        T.no(ok)
+        T.eq(kind, "zip")
+        T.no(H.exists(path))
+        H.rmdir(dir)
+    end)
+    T.it("a failed close (full disk at flush) is a write error", function()
+        local body = "PK\3\4good"
+        local transport = fake_transport({ [URL] = { code = 200, body = body } })
+        local fh = { write = function() return true end, close = function() return nil, "disk full" end }
+        local ok, kind, err = update.download(dctx(transport, "/nonexistent/u.zip", {
+            open = function() return fh end,
+        }), rel_for(body), "/nonexistent/u.zip")
+        T.no(ok)
+        T.eq(kind, "write")
+        T.ok(err:find("disk full"), err)
+    end)
+end)
+
+T.describe("round 1: install verifies, checks the parent and syncs", function()
+    local LIVE = "/p/tokindle.koplugin"
+    local function inst(opts)
+        opts = opts or {}
+        local fs = fake_fs()
+        plugin_tree(fs, LIVE, "0.1.1")
+        local c = { fs = fs, live = LIVE, zip_path = "/s/u.zip", archive = fake_archive(good_entries()),
+            download = function() return true end, remove_zip = function() end, heartbeat = function() end,
+            alive = opts.alive, compile = opts.compile }
+        return c, fs, rel_for("zipbytes")
+    end
+    local function old_kept(fs)
+        T.eq(fs.read(LIVE .. "/main.lua"), "main 0.1.1")
+        T.no(fs.exists(LIVE .. ".update-new"))
+        T.no(fs.exists(LIVE .. ".update-old"))
+    end
+    T.it("a short write (full disk at flush) is caught before the swap (I1)", function()
+        local c, fs, rel = inst()
+        fs.short_write[LIVE .. ".update-new/_meta.lua"] = true
+        local r = update.install(c, rel)
+        T.eq(r.status, "failed")
+        T.eq(r.kind, "verify")
+        old_kept(fs)
+    end)
+    T.it("every .lua is compiled; one that does not compile is not installed", function()
+        local compiled = {}
+        local c, fs, rel = inst({ compile = function(p)
+            compiled[#compiled + 1] = p
+            if p:match("api%.lua$") then return nil, "syntax error" end
+            return true
+        end })
+        local r = update.install(c, rel)
+        T.eq(r.kind, "verify")
+        T.ok(r.error:find("api.lua", 1, true), r.error)
+        T.eq(#compiled, 3, "_meta.lua, main.lua, api.lua; not LICENSE or cacert.pem")
+        old_kept(fs)
+    end)
+    T.it("a folder changed under the unpack is caught (I3)", function()
+        local c, fs, rel = inst()
+        fs.on_write = function(p)
+            if p:match("cacert%.pem$") then
+                fs.nodes[LIVE .. ".update-new/main.lua"] = nil -- deleted by someone else
+            end
+        end
+        T.eq(update.install(c, rel).kind, "verify")
+        old_kept(fs)
+        c, fs, rel = inst()
+        fs.on_write = function(p)
+            if p:match("cacert%.pem$") then
+                fs.nodes[LIVE .. ".update-new/stray"] = { kind = "file", data = "x" }
+            end
+        end
+        T.eq(update.install(c, rel).kind, "verify")
+        old_kept(fs)
+    end)
+    T.it("stops before the unpack when KOReader is gone (I3)", function()
+        local c, fs, rel = inst({ alive = function() return false end })
+        local r = update.install(c, rel)
+        T.eq(r.kind, "aborted")
+        old_kept(fs)
+        T.eq(#c.archive.reads, 0, "nothing unpacked")
+    end)
+    T.it("stops before the swap when KOReader went away during the unpack (I3)", function()
+        local n = 0
+        local c, fs, rel = inst({ alive = function() n = n + 1 return n < 2 end })
+        local r = update.install(c, rel)
+        T.eq(r.kind, "aborted")
+        old_kept(fs)
+    end)
+    T.it("syncs after the unpack, and after the renames before deleting the old version (M8)", function()
+        local c, fs, rel = inst()
+        T.eq(update.install(c, rel).status, "ok")
+        local first_rename, second_rename, sync_before, sync_after, first_remove
+        for i, e in ipairs(fs.log) do
+            if e == "rename " .. LIVE .. " -> " .. LIVE .. ".update-old" then first_rename = i end
+            if e == "rename " .. LIVE .. ".update-new -> " .. LIVE then second_rename = i end
+            if e == "sync" and not first_rename then sync_before = i end
+            if e == "sync" and second_rename and not sync_after then sync_after = i end
+            if second_rename and not first_remove and e:find("^remove " .. LIVE:gsub("%p", "%%%0") .. "%.update%-old") then
+                first_remove = i
+            end
+        end
+        T.ok(sync_before, "sync before the swap")
+        T.ok(second_rename and sync_after and first_remove, table.concat(fs.log, "\n"))
+        T.ok(second_rename < sync_after and sync_after < first_remove)
+    end)
+end)
+
+T.describe("round 1: folders after a crash or a killed child", function()
+    local LIVE = "/p/tokindle.koplugin"
+    T.it("a user's own .old and .new folders are left alone (M5)", function()
+        local fs = fake_fs()
+        plugin_tree(fs, LIVE, "0.2.0")
+        plugin_tree(fs, LIVE .. ".old", "0.1.0")
+        plugin_tree(fs, LIVE .. ".new", "0.3.0")
+        update.recover(fs, LIVE)
+        update.startup_cleanup(fs, LIVE, nil, 1000)
+        T.ok(fs.exists(LIVE .. ".old/main.lua"))
+        T.ok(fs.exists(LIVE .. ".new/main.lua"))
+    end)
+    T.it("start-up clean-up waits while an install lock is fresh (I3)", function()
+        local fs = fake_fs()
+        plugin_tree(fs, LIVE, "0.1.1")
+        plugin_tree(fs, LIVE .. ".update-new", "0.2.0")
+        T.ok(update.startup_cleanup(fs, LIVE, "1000", 1060).skipped)
+        T.ok(fs.exists(LIVE .. ".update-new"))
+        T.ok(update.startup_cleanup(fs, LIVE, "1000", 1000 + update.LOCK_FRESH).removed_new, "stale lock")
+        plugin_tree(fs, LIVE .. ".update-new", "0.2.0")
+        T.ok(update.startup_cleanup(fs, LIVE, "junk", 1000).removed_new)
+        plugin_tree(fs, LIVE .. ".update-new", "0.2.0")
+        T.ok(update.startup_cleanup(fs, LIVE, "99999", 1000).removed_new, "a lock from the future")
+    end)
+    T.it("killed between the renames: the old version is put back", function()
+        local fs = fake_fs()
+        plugin_tree(fs, LIVE .. ".update-old", "0.1.1")
+        plugin_tree(fs, LIVE .. ".update-new", "0.2.0")
+        T.eq(update.after_failure(fs, LIVE, "0.2.0", "0.1.1"), "kept")
+        T.eq(fs.read(LIVE .. "/main.lua"), "main 0.1.1")
+        T.no(fs.exists(LIVE .. ".update-new"))
+    end)
+    T.it("killed after the swap: counts as installed", function()
+        local fs = fake_fs()
+        plugin_tree(fs, LIVE, "0.2.0")
+        plugin_tree(fs, LIVE .. ".update-old", "0.1.1")
+        T.eq(update.after_failure(fs, LIVE, "0.2.0", "0.1.1"), "installed")
+        T.no(fs.exists(LIVE .. ".update-old"))
+    end)
+    T.it("says when the plugin folder is gone (M6)", function()
+        local fs = fake_fs()
+        plugin_tree(fs, LIVE .. ".update-old", "0.1.1")
+        fs.fail_rename[LIVE .. ".update-old"] = true
+        T.eq(update.after_failure(fs, LIVE, "0.2.0", "0.1.1"), "missing")
+    end)
+    T.it("a failure before the swap: kept", function()
+        local fs = fake_fs()
+        plugin_tree(fs, LIVE, "0.1.1")
+        T.eq(update.after_failure(fs, LIVE, "0.2.0", "0.1.1"), "kept")
+    end)
+end)
+
+T.describe("round 1: run_child", function()
+    local LIVE = "/p/tokindle.koplugin"
+    local BODY = "PK\3\4zipbytes"
+    local function api_body(over)
+        local r = release(over)
+        r.assets[1].size = #BODY
+        r.assets[1].digest = "sha256:" .. H.fakehash(BODY)
+        return H.json.encode(r)
+    end
+    local function setup(routes, over)
+        local dir = H.tmpdir()
+        local fs = fake_fs()
+        plugin_tree(fs, LIVE, "0.1.1")
+        local transport, calls = fake_transport(routes)
+        local deps = { transport = transport, json = H.json, current = "0.1.1", fs = fs,
+            archive = fake_archive(good_entries()), new_hasher = H.fake_hasher,
+            open = function(p, mode) return io.open(p, mode) end,
+            alive = function() return true end, heartbeat = function() end, now = function() return 5000 end }
+        for k, v in pairs(over or {}) do deps[k] = v end
+        local snap = { what = "install", live = LIVE, zip_path = dir .. "/u.zip", lock_path = "/p/lock",
+            release = { version = "0.2.0", tag = "v0.2.0", url = URL, size = #BODY, sha256 = H.fakehash(BODY) } }
+        return deps, snap, fs, calls, dir
+    end
+    T.it("check asks GitHub", function()
+        local deps, snap = setup({ [update.API_URL] = { code = 200, body = api_body() } })
+        snap.what = "check"
+        local r = update.run_child(snap, deps)
+        T.eq(r.status, "ok")
+        T.eq(r.release.version, "0.2.0")
+    end)
+    T.it("install asks again, then installs; the lock is held meanwhile", function()
+        local deps, snap, fs, calls, dir = setup({
+            [update.API_URL] = { code = 200, body = api_body() },
+            [URL] = { code = 200, body = BODY },
+        })
+        local lock_seen
+        fs.on_write = function(p) if p == "/p/lock" then lock_seen = fs.read(p) end end
+        local r = update.run_child(snap, deps)
+        T.eq(r.status, "ok", r.error)
+        T.eq(fs.read(LIVE .. "/main.lua"), "main new")
+        T.eq(lock_seen, "5000")
+        T.no(fs.exists("/p/lock"), "lock released")
+        T.eq(calls[1].url, update.API_URL)
+        T.eq(calls[2].url, URL)
+        H.rmdir(dir)
+    end)
+    T.it("a release pulled or replaced meanwhile is not installed (I2)", function()
+        for _, route in ipairs({
+            { code = 404, body = "{}" },
+            { code = 200, body = api_body({ prerelease = true }) },
+            { code = 200, body = H.json.encode(release()) }, -- another digest
+        }) do
+            local deps, snap, fs, calls, dir = setup({ [update.API_URL] = route, [URL] = { code = 200, body = BODY } })
+            local r = update.run_child(snap, deps)
+            T.eq(r.status, "failed")
+            T.eq(r.kind, "withdrawn")
+            T.eq(#calls, 1, "nothing downloaded")
+            T.eq(fs.read(LIVE .. "/main.lua"), "main 0.1.1")
+            H.rmdir(dir)
+        end
+    end)
+    T.it("a failed re-check stops the install", function()
+        local deps, snap, _, calls, dir = setup({ [update.API_URL] = { err = "timeout" } })
+        local r = update.run_child(snap, deps)
+        T.eq(r.status, "failed")
+        T.eq(r.kind, "transient")
+        T.eq(#calls, 1)
+        H.rmdir(dir)
+    end)
+    T.it("no zip support: a clean failure", function()
+        local deps, snap, _, calls, dir = setup({}, { archive = false, archive_err = "no libarchive" })
+        deps.archive = nil
+        local r = update.run_child(snap, deps)
+        T.eq(r.kind, "unzip")
+        T.eq(#calls, 0)
+        H.rmdir(dir)
     end)
 end)

@@ -472,7 +472,7 @@ local function childUpdate(snap)
                 hex = function() return feed() end,
             }
         end,
-        open = function(path) return io.open(path, "wb") end,
+        open = function(path, mode) return io.open(path, mode) end,
         remove = function(path) os.remove(path) end,
         alive = parentWatch(),
         heartbeat = heartbeat,
