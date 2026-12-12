@@ -79,6 +79,18 @@ To uninstall, delete the folder and the settings file
   If the server cannot be reached, a message says to remove the device at
   tokindle.in instead.
 
+### Updates
+
+Once a day at most, right after a successful check for books, the plugin
+asks GitHub whether a newer release exists. If one does, it asks "Update
+now?". Tap **Update** to download, check and install it, then restart
+KOReader; tap **Not now** and it asks again about that version after 7 days.
+While an update is waiting, the menu also shows **Update to X.Y.Z**. Nothing
+installs without your tap, and if anything goes wrong the current version
+keeps working. You can check by hand in **Settings > Check for updates**, or
+turn off **Check for updates automatically** there. The check sends no
+device name and no token.
+
 ### When it checks
 
 - after the device wakes (about 10 s later; if Wi-Fi is not back yet, again
