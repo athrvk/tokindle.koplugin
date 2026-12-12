@@ -101,6 +101,7 @@ local function install_stubs()
             preventStandby = function() env.prevent = (env.prevent or 0) + 1 end,
             allowStandby = function() env.prevent = env.prevent - 1 end,
             scheduleIn = function(_, s, f) env.scheduled[#env.scheduled + 1] = { s = s, f = f } end,
+            askForRestart = function(_, msg) env.restart = msg end,
             unschedule = function(_, f)
                 for i = #env.scheduled, 1, -1 do
                     if env.scheduled[i].f == f then table.remove(env.scheduled, i) end
@@ -141,6 +142,13 @@ local function install_stubs()
                 end
                 return nil
             end,
+            symlinkattributes = function(path, what)
+                if what == "mode" then
+                    return env.dirs[path] and "directory" or (H.exists(path) and "file" or nil)
+                end
+                return nil
+            end,
+            dir = function() return function() return nil end end,
             mkdir = function(p) env.dirs[p] = true return true end,
         }
     end
@@ -871,5 +879,148 @@ T.describe("menu polish (E1-E3, P1-P8)", function()
         for i = 1, 4 do
             T.ok(items[i].help_text or items[i].help_text_func, "row " .. i)
         end
+    end)
+end)
+
+T.describe("main.lua updates (stubbed KOReader)", function()
+    local SHA = string.rep("ab", 32)
+    local function release(v)
+        v = v or "0.2.0"
+        return { version = v, tag = "v" .. v, size = 1000, sha256 = SHA,
+            url = "https://github.com/athrvk/tokindle.koplugin/releases/download/v" .. v
+                .. "/tokindle.koplugin-" .. v .. ".zip" }
+    end
+    local function last() return env.shown[#env.shown] end
+    --- A successful check for books; returns the update check it scheduled.
+    local function good_pull(items)
+        find_item(items, "Check now").callback()
+        finish_child(#env.child_fns, { status = "ok", list_kind = "empty" })
+        return take(4)
+    end
+    --- Runs the automatic update check and answers it with `res`.
+    local function auto_check(items, res)
+        local check = good_pull(items)
+        T.ok(check, "an update check follows the pull")
+        check.f()
+        finish_child(#env.child_fns, res)
+    end
+    local function with_clock(offset, fn)
+        local real = os.time
+        os.time = function(t) if t then return real(t) end return real() + offset end
+        local ok, err = pcall(fn)
+        os.time = real
+        assert(ok, err)
+    end
+
+    T.it("checks after a successful pull, once a day, and offers a newer version", function()
+        local _, menu = load_plugin()
+        local items = pair(menu)
+        local check = good_pull(items)
+        T.ok(check)
+        local before = #env.child_fns
+        check.f()
+        T.eq(#env.child_fns, before + 1, "the check runs in a child")
+        finish_child(#env.child_fns, { status = "ok", release = release() })
+        local box = last()
+        T.eq(box.text, "toKindle 0.2.0 is available (you have 0.1.1). Update now?")
+        T.eq(box.ok_text, "Update")
+        T.eq(box.cancel_text, "Not now")
+        T.ok(find_item(menu.tokindle.sub_item_table_func(), "Update to 0.2.0"))
+        T.eq(good_pull(items), nil, "not again the same day")
+        with_clock(25 * 3600, function()
+            T.ok(good_pull(items), "again the next day")
+        end)
+    end)
+
+    T.it("Not now stays quiet for 7 days for that version; a manual check still offers it", function()
+        local _, menu = load_plugin()
+        local items = pair(menu)
+        auto_check(items, { status = "ok", release = release() })
+        last().cancel_callback()
+        with_clock(2 * 86400, function()
+            local check = good_pull(items)
+            check.f()
+            local shown = #env.shown
+            finish_child(#env.child_fns, { status = "ok", release = release() })
+            T.eq(#env.shown, shown, "snoozed: no box")
+        end)
+        with_clock(4 * 86400, function()
+            good_pull(items).f()
+            finish_child(#env.child_fns, { status = "ok", release = release("0.2.1") })
+            T.eq(last().ok_text, "Update", "a newer version is offered at once")
+            last().cancel_callback()
+        end)
+        find_item(settings_of(items), "Check for updates").callback()
+        finish_child(#env.child_fns, { status = "ok", release = release("0.2.1") })
+        T.eq(last().ok_text, "Update", "a manual check offers it anyway")
+    end)
+
+    T.it("no automatic check when it is off, after a failed pull, or across a suspend", function()
+        local p, menu = load_plugin()
+        local items = pair(menu)
+        local auto = find_item(settings_of(items), "Check for updates automatically")
+        T.eq(auto.checked_func(), true, "on by default")
+        auto.callback()
+        T.eq(good_pull(items), nil)
+        auto.callback()
+        find_item(items, "Check now").callback()
+        finish_child(#env.child_fns, { status = "transient", error = "x" })
+        T.eq(take(4), nil)
+        find_item(items, "Check now").callback()
+        finish_child(#env.child_fns, { status = "ok", list_kind = "empty" })
+        p:onSuspend()
+        T.eq(take(4), nil)
+    end)
+
+    T.it("a manual check says when it is up to date, or that it failed", function()
+        local _, menu = load_plugin()
+        local s = settings_of(menu.tokindle.sub_item_table_func())
+        find_item(s, "Check for updates").callback()
+        finish_child(#env.child_fns, { status = "ok" })
+        T.ok(texts():find("toKindle is up to date (version 0.1.1).", 1, true))
+        find_item(s, "Check for updates").callback()
+        finish_child(#env.child_fns, { status = "transient", error = "x" })
+        T.ok(texts():find("Could not check for updates", 1, true))
+    end)
+
+    T.it("no update while a check for books runs", function()
+        local _, menu = load_plugin()
+        local items = pair(menu)
+        auto_check(items, { status = "ok", release = release() })
+        find_item(items, "Check now").callback()
+        local before = #env.child_fns
+        find_item(menu.tokindle.sub_item_table_func(), "Update to 0.2.0").callback()
+        T.eq(#env.child_fns, before)
+        T.ok(texts():find("Try the update again when it ends", 1, true))
+    end)
+
+    T.it("Update installs in a child, then asks to restart", function()
+        local _, menu = load_plugin()
+        local items = pair(menu)
+        auto_check(items, { status = "ok", release = release() })
+        local before = #env.child_fns
+        last().ok_callback()
+        T.eq(#env.child_fns, before + 1, "the install runs in a child")
+        finish_child(#env.child_fns, { status = "ok", version = "0.2.0" })
+        T.eq(env.restart, "toKindle 0.2.0 is installed. Restart KOReader now?")
+        local top = menu.tokindle.sub_item_table_func()
+        T.ok(find_item(top, "Restart to finish the update to 0.2.0"))
+        T.no(find_item(top, "Update to"))
+        before = #env.child_fns
+        find_item(settings_of(top), "Check for updates").callback()
+        T.eq(#env.child_fns, before, "no new check before the restart")
+    end)
+
+    T.it("a failed install shows one message, and the update can be tried again", function()
+        local _, menu = load_plugin()
+        local items = pair(menu)
+        auto_check(items, { status = "ok", release = release() })
+        last().ok_callback()
+        local shown = #env.shown
+        finish_child(#env.child_fns, { status = "failed", kind = "digest", error = "file check failed" })
+        T.eq(#env.shown, shown + 1, "one message")
+        T.eq(last().text, "The update was not installed. toKindle 0.1.1 keeps working. Try again later.")
+        T.eq(env.restart, nil)
+        T.ok(find_item(menu.tokindle.sub_item_table_func(), "Update to 0.2.0"))
     end)
 end)

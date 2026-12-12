@@ -43,6 +43,16 @@ local journal = require("tokindle/journal")
 local outcome = require("tokindle/outcome")
 local schedule = require("tokindle/schedule")
 local settings = require("tokindle/settings")
+local update = require("tokindle/update")
+-- The child-side modules are loaded here too, not first in the child: the
+-- child is a fork and inherits them. After an update has swapped the plugin
+-- folder, checks before the restart then still run this version's code
+-- instead of mixing in files of the new one.
+local api = require("tokindle/api")
+local download = require("tokindle/download")
+local pull = require("tokindle/pull")
+local tls = require("tokindle/tls")
+local transport = require("tokindle/transport")
 
 local VERSION = "0.1.1"
 
@@ -176,7 +186,9 @@ end
 
 -- Everything below in this section runs in the forked subprocess.
 
-local function childDeps(snap)
+--- The verified HTTPS transport (tls.lua, transport.lua) with the plugin's
+-- user agent. Returns socketutil, transport_fn.
+local function childTransport(snap)
     local socketutil = require("socketutil")
     local http = require("socket.http")
     local https = require("ssl.https")
@@ -184,9 +196,6 @@ local function childDeps(snap)
     local socket = require("socket")
     local url = require("socket.url")
     local ltn12 = require("ltn12")
-    local api = require("tokindle/api")
-    local tls = require("tokindle/tls")
-    local transport = require("tokindle/transport")
 
     local transport_fn = transport.new({
         http = http, socket = socket, url = url, ltn12 = ltn12, tls = tls, ssl = ssl,
@@ -194,6 +203,11 @@ local function childDeps(snap)
         timeout = function() return https.TIMEOUT end,
         user_agent = "toKindle-Inbox/" .. VERSION .. " " .. tostring(http.USERAGENT),
     })
+    return socketutil, transport_fn
+end
+
+local function childDeps(snap)
+    local socketutil, transport_fn = childTransport(snap)
     local function makeApi(base)
         return api.new({ transport = transport_fn, json = codec, base = base, token = snap.token,
             plugin_version = VERSION })
@@ -268,8 +282,6 @@ local function childPull(snap)
     local sha2 = require("ffi/sha2")
     local util = require("util")
     local NetworkMgr = require("ui/network/manager")
-    local download = require("tokindle/download")
-    local pull = require("tokindle/pull")
 
     local heartbeat = heartbeatWriter(snap.hb_path)
     heartbeat(true)
@@ -354,6 +366,124 @@ local function childCall(snap, what)
     return client:pair_poll(snap.device_code)
 end
 
+--- File system for update.lua (swap, rollback, unpack). Also used in the
+-- UI process to clean up after a stopped install.
+local function updateFs()
+    return {
+        kind = function(p)
+            local m = lfs.symlinkattributes(p, "mode")
+            if m == "directory" or m == "link" then
+                return m
+            end
+            return m and "file" or nil
+        end,
+        is_dir = function(p) return isDir(p) end,
+        exists = function(p) return lfs.symlinkattributes(p, "mode") ~= nil end,
+        list = function(dir)
+            local out = {}
+            pcall(function()
+                for name in lfs.dir(dir) do
+                    if name ~= "." and name ~= ".." then
+                        out[#out + 1] = name
+                    end
+                end
+            end)
+            return out
+        end,
+        mkdir = function(p) return lfs.mkdir(p) end,
+        write = function(path, data)
+            local f, err = io.open(path, "wb")
+            if not f then
+                return nil, err
+            end
+            local ok, werr = f:write(data)
+            if not ok then
+                f:close()
+                return nil, werr
+            end
+            f:flush()
+            if fsio.fsync then
+                pcall(fsio.fsync, f)
+            end
+            f:close()
+            return true
+        end,
+        rename = function(a, b) return os.rename(a, b) end,
+        remove = function(p) return os.remove(p) end,
+    }
+end
+
+--- The zip reader for update.lua, on KOReader's ffi/archiver (libarchive).
+-- Files are read into memory and written by update.lua itself, so
+-- libarchive never writes to disk (no owner, mode or time setting on the
+-- device's storage).
+local function archiveReader(Archiver)
+    return {
+        open = function(path)
+            local r = Archiver.Reader:new()
+            if not r:open(path) then
+                return nil, r.err or "cannot open"
+            end
+            return {
+                entries = function()
+                    local out = {}
+                    for e in r:iterate() do
+                        out[#out + 1] = { path = e.path, mode = e.mode, size = tonumber(e.size) }
+                    end
+                    if r.err then
+                        return nil, r.err
+                    end
+                    return out
+                end,
+                read = function(p)
+                    local data = r:extractToMemory(p)
+                    if not data then
+                        return nil, r.err or "cannot extract"
+                    end
+                    return data
+                end,
+                close = function() r:close() end,
+            }
+        end,
+    }
+end
+
+--- Update check ("check") or install ("install"), in the child.
+local function childUpdate(snap)
+    local socketutil, transport_fn = childTransport(snap)
+    if snap.what == "check" then
+        socketutil:set_timeout(10, 30)
+        return update.fetch_release({ transport = transport_fn, json = codec, current = VERSION })
+    end
+    socketutil:set_timeout(socketutil.FILE_BLOCK_TIMEOUT or 15, -1)
+    local heartbeat = heartbeatWriter(snap.hb_path)
+    heartbeat(true)
+    local ok_a, Archiver = pcall(require, "ffi/archiver")
+    if not ok_a then
+        return { status = "failed", kind = "unzip", error = "no ffi/archiver: " .. tostring(Archiver) }
+    end
+    local sha2 = require("ffi/sha2")
+    return update.install({
+        transport = transport_fn,
+        new_hasher = function()
+            local feed = sha2.sha256()
+            return {
+                update = function(chunk) feed(chunk) end,
+                hex = function() return feed() end,
+            }
+        end,
+        open = function(path) return io.open(path, "wb") end,
+        remove = function(path) os.remove(path) end,
+        alive = parentWatch(),
+        heartbeat = heartbeat,
+        fs = updateFs(),
+        archive = archiveReader(Archiver),
+        live = snap.live,
+        zip_path = snap.zip_path,
+        remove_zip = function(path) os.remove(path) end,
+    }, snap.release)
+end
+
 ---------------------------------------------------------------- parent side
 
 local Plugin -- forward
@@ -411,6 +541,7 @@ local function unscheduleAll()
     UIManager:unschedule(Shared.onResumeCheck)
     UIManager:unschedule(Shared.onNetworkCheck)
     UIManager:unschedule(Shared.recoverJournal)
+    UIManager:unschedule(Shared.onUpdateCheck)
 end
 
 --- (Re)arms the one periodic timer. With keep = true, an armed timer is
@@ -556,6 +687,11 @@ local function onPullDone(res, manual)
         end
     end
     Shared.reschedule()
+    -- the daily update check rides on a successful inbox check (Wi-Fi is up)
+    if res.status == "ok" and st.update_auto and update.due(st, os.time()) and not Shared.update_installed then
+        UIManager:unschedule(Shared.onUpdateCheck)
+        UIManager:scheduleIn(4, Shared.onUpdateCheck)
+    end
     local menu = Shared.pull_menu
     Shared.pull_menu = nil
     refreshMenu(menu)
@@ -687,6 +823,215 @@ end)
 Shared.onNetworkCheck = safe("network", function()
     Shared.startPull(false)
 end)
+
+---------------------------------------------------------------- updates
+
+local function updateZipPath()
+    return settingsDir() .. "/tokindle_update.zip"
+end
+
+local function restartText(version)
+    return T(_("toKindle %1 is installed. Restart KOReader now?"), version)
+end
+
+local function startUpdateJob(what, extra, on_done)
+    local snap = { what = what, cafile = caFile(), hb_path = hbPath() }
+    for k, v in pairs(extra or {}) do
+        snap[k] = v
+    end
+    local install = what == "install"
+    return bg.start({
+        name = "update_" .. what,
+        task = function() return childUpdate(snap) end,
+        on_done = on_done,
+        hb_path = snap.hb_path,
+        idle_timeout = install and 120 or 60,
+        hard_timeout = install and 900 or 90,
+        poll = 1,
+    })
+end
+
+--- The live folder now holds `version`? (an install stopped after its swap)
+local function liveVersion()
+    local p = update.paths(Shared.plugin_path)
+    if not p then
+        return nil
+    end
+    return update.meta_version(fsio.read(p.live .. "/_meta.lua", 64 * 1024))
+end
+
+local function onUpdateInstalled(res, rel)
+    fsio.remove(updateZipPath())
+    local menu = Shared.update_menu
+    Shared.update_menu = nil
+    local version = res.status == "ok" and res.version or nil
+    if not version then
+        logger.warn("tokindle: update not installed:", res.kind or res.status, res.error)
+        -- a stopped child may have left the folders half swapped: put the
+        -- running version back, or keep the new one if it is complete
+        local ok, r = pcall(update.recover, updateFs(), Shared.plugin_path)
+        if not ok then
+            logger.warn("tokindle: update clean-up failed:", r)
+        end
+        local live = liveVersion()
+        if live and live == rel.version and live ~= VERSION then
+            version = live
+        elseif res.kind == "broken" and not (ok and r.restored) then
+            refreshMenu(menu)
+            notify(_("The update failed and toKindle could not put itself back. Install it again from the release zip."))
+            return
+        else
+            refreshMenu(menu)
+            notify(T(_("The update was not installed. toKindle %1 keeps working. Try again later."), VERSION))
+            return
+        end
+    end
+    Shared.update_installed = version
+    local st = getState()
+    st.update_available = nil
+    st.update_snooze = nil
+    save()
+    refreshMenu(menu)
+    UIManager:askForRestart(restartText(version))
+end
+
+--- Downloads and installs the stored newer release (one tap).
+function Shared.installUpdate()
+    if Shared.update_installed then
+        UIManager:askForRestart(restartText(Shared.update_installed))
+        return
+    end
+    local rel = update.available(getState(), VERSION)
+    if not rel then
+        notify(_("No update to install."), 3)
+        return
+    end
+    -- no update while a book is downloading (or any other job runs)
+    local function busy()
+        if bg.busy() then
+            notify(bg.name() == "pull" and _("A check for books is running. Try the update again when it ends.")
+                or _("Busy, try again in a moment."), 3)
+            return true
+        end
+    end
+    if busy() then
+        return
+    end
+    local NetworkMgr = require("ui/network/manager")
+    NetworkMgr:runWhenOnline(safe("update online", function()
+        if busy() then
+            return
+        end
+        local ok = startUpdateJob("install",
+            { release = rel, live = Shared.plugin_path, zip_path = updateZipPath() },
+            safe("update result", function(res) onUpdateInstalled(res, rel) end))
+        if ok then
+            notify(_("Downloading the update…"), 2)
+        else
+            notify(_("Busy, try again in a moment."), 3)
+        end
+    end))
+end
+
+local function offerUpdate(rel)
+    local ConfirmBox = require("ui/widget/confirmbox")
+    UIManager:show(ConfirmBox:new{
+        text = T(_("toKindle %1 is available (you have %2). Update now?"), rel.version, VERSION),
+        ok_text = _("Update"),
+        cancel_text = _("Not now"),
+        ok_callback = safe("update now", function()
+            Shared.installUpdate()
+        end),
+        -- also runs when the box is tapped away
+        cancel_callback = safe("update not now", function()
+            update.snooze(getState(), rel.version, os.time())
+            save()
+        end),
+    })
+end
+
+local function onUpdateChecked(res, manual)
+    local menu = Shared.update_menu
+    Shared.update_menu = nil
+    if res.status ~= "ok" then
+        logger.info("tokindle: update check failed:", res.status, res.error)
+        if manual then
+            notify(res.status == "tls" and _(outcome.MESSAGES.tls)
+                or _("Could not check for updates. Try again later."))
+        end
+        refreshMenu(menu)
+        return
+    end
+    if res.note then
+        logger.info("tokindle: latest release not offered:", res.note)
+    end
+    local st = getState()
+    local now = os.time()
+    update.record_check(st, res.release, VERSION, now)
+    save()
+    refreshMenu(menu)
+    local rel = update.available(st, VERSION)
+    if rel then
+        if manual or update.should_offer(st, rel.version, now) then
+            offerUpdate(rel)
+        end
+    elseif manual then
+        notify(T(_("toKindle is up to date (version %1)."), VERSION), 3)
+    end
+end
+
+--- Asks GitHub for the latest release. manual = true from the menu.
+function Shared.checkUpdates(manual)
+    if Shared.update_installed then
+        if manual then
+            UIManager:askForRestart(restartText(Shared.update_installed))
+        end
+        return
+    end
+    local st = getState()
+    local now = os.time()
+    if not manual then
+        if Shared.suspended or not st.update_auto or not update.due(st, now) then return end
+        if not wifiLooksUp() then return end
+    end
+    if bg.busy() then
+        if manual then
+            notify(_("Busy, try again in a moment."), 3)
+        end
+        return
+    end
+    -- counted at the start, so a failing check is not retried all day
+    st.update_checked = now
+    save()
+    local ok = startUpdateJob("check", nil, safe("update check result", function(res)
+        onUpdateChecked(res, manual)
+    end))
+    if manual then
+        if ok then
+            notify(_("Checking for updates…"), 2)
+        else
+            notify(_("Busy, try again in a moment."), 3)
+        end
+    end
+end
+
+Shared.onUpdateCheck = safe("update check", function()
+    Shared.checkUpdates(false)
+end)
+
+--- Once per program start: leftovers of an install that crashed.
+local function recoverUpdate()
+    if Shared.update_recovered or bg.busy() then
+        return
+    end
+    Shared.update_recovered = true
+    fsio.remove(updateZipPath())
+    local r = update.recover(updateFs(), Shared.plugin_path)
+    if r.restored or r.removed_new or r.removed_old then
+        logger.info("tokindle: cleaned up after an earlier update:", r.restored and "restored" or "",
+            r.removed_new and "removed .new" or "", r.removed_old and "removed .old" or "")
+    end
+end
 
 ---------------------------------------------------------------- pairing
 
@@ -1097,7 +1442,64 @@ local function settingsItems()
                 return T(_("Check interval: %1 min"), getState().interval_min)
             end,
             sub_item_table_func = intervalItems,
+            separator = true,
         },
+        {
+            text = _("Check for updates"),
+            keep_menu_open = true,
+            callback = safe("check updates", function(touchmenu_instance)
+                local NetworkMgr = require("ui/network/manager")
+                NetworkMgr:runWhenOnline(safe("check updates online", function()
+                    Shared.update_menu = touchmenu_instance
+                    Shared.checkUpdates(true)
+                    if bg.name() ~= "update_check" then
+                        Shared.update_menu = nil
+                    end
+                end))
+            end),
+            help_text = T(_("Looks for a newer toKindle on GitHub now. This is version %1. Nothing is installed without your tap."), VERSION),
+        },
+        {
+            text = _("Check for updates automatically"),
+            checked_func = function() return getState().update_auto end,
+            callback = safe("auto update check", function()
+                local st = getState()
+                st.update_auto = not st.update_auto
+                save()
+            end),
+            help_text = _("At most once a day, right after a successful check for books. A new version is offered, never installed without your tap."),
+        },
+    }
+end
+
+--- The "Update to X.Y.Z" row while a newer version is known; after an
+-- install, a row to restart.
+local function updateItem()
+    if Shared.update_installed then
+        return {
+            text = T(_("Restart to finish the update to %1"), Shared.update_installed),
+            keep_menu_open = true,
+            callback = safe("restart for update", function()
+                UIManager:askForRestart(restartText(Shared.update_installed))
+            end),
+            help_text = _("The new version is in place. It runs after KOReader restarts."),
+        }
+    end
+    local rel = update.available(getState(), VERSION)
+    if not rel then
+        return nil
+    end
+    return {
+        text = T(_("Update to %1"), rel.version),
+        keep_menu_open = true,
+        callback = safe("update menu", function(touchmenu_instance)
+            Shared.update_menu = touchmenu_instance
+            Shared.installUpdate()
+            if bg.name() ~= "update_install" then
+                Shared.update_menu = nil
+            end
+        end),
+        help_text = T(_("Downloads toKindle %1 from GitHub, checks it and installs it. This is version %2. If anything fails, this version keeps working."), rel.version, VERSION),
     }
 end
 
@@ -1147,7 +1549,7 @@ local function unpairDevice(touchmenu_instance)
 end
 
 local function inboxItems()
-    return {
+    local items = {
         {
             text_func = statusLine,
             keep_menu_open = true,
@@ -1213,9 +1615,14 @@ local function inboxItems()
                 return _("Settings: automatic checks off")
             end,
             sub_item_table_func = settingsItems,
-            help_text = _("Delivery folder, automatic checks and how often they run."),
+            help_text = _("Delivery folder, automatic checks, how often they run, and updates."),
         },
     }
+    local upd = updateItem()
+    if upd then
+        table.insert(items, 2, upd)
+    end
+    return items
 end
 
 ---------------------------------------------------------------- plugin
@@ -1240,6 +1647,7 @@ function Plugin:init()
     if not ok then
         logger.warn("tokindle: init failed:", err)
     end
+    safe("update clean-up", recoverUpdate)()
 end
 
 function Plugin:addToMainMenu(menu_items)
