@@ -42,6 +42,7 @@ local itemfail = require("tokindle/itemfail")
 local journal = require("tokindle/journal")
 local outcome = require("tokindle/outcome")
 local quotes = require("tokindle/quotes")
+local rotate = require("tokindle/rotate")
 local schedule = require("tokindle/schedule")
 local settings = require("tokindle/settings")
 local update = require("tokindle/update")
@@ -111,11 +112,15 @@ local function settingsDir()
     return DataStorage:getSettingsDir()
 end
 
+local function openStore()
+    return LuaSettings:open(settingsDir() .. "/" .. settings.FILE)
+end
+
 local function getState()
     if Shared.st then
         return Shared.st
     end
-    Shared.store = LuaSettings:open(settingsDir() .. "/" .. settings.FILE)
+    Shared.store = openStore()
     Shared.st = settings.load(Shared.store)
     Shared.st.sched = Shared.st.sched or schedule.new()
     return Shared.st
@@ -128,6 +133,11 @@ local function save()
             logger.warn("tokindle: saving settings failed:", err)
         end
     end
+end
+
+--- Whether the new token of a rotation is in the settings file.
+local function nextTokenSaved()
+    return settings.on_disk(openStore, "token_next", getState().token_next)
 end
 
 local function notify(text, timeout)
@@ -402,6 +412,8 @@ local function childCall(snap, what)
         return client:pair_start(snap.name, snap.model)
     elseif what == "revoke" then
         return client:revoke()
+    elseif what == "rotate" then
+        return client:rotate()
     end
     return client:pair_poll(snap.device_code)
 end
@@ -500,7 +512,8 @@ end
 
 --- (Re)arms the one periodic timer. With keep = true, an armed timer is
 -- left alone (opening a book must not push the next check further away).
-function Shared.reschedule(keep)
+-- With soon = true, the check runs as soon as the limits allow.
+function Shared.reschedule(keep, soon)
     local st = getState()
     local now = os.time()
     if keep and Shared.timer_due and Shared.timer_due > now then
@@ -511,7 +524,7 @@ function Shared.reschedule(keep)
     if not st.token or not st.auto_check or Shared.suspended then
         return
     end
-    local delay = schedule.next_delay(st.sched, now, st.interval_min * 60)
+    local delay = schedule.next_delay(st.sched, now, soon and 0 or st.interval_min * 60)
     Shared.timer_due = now + delay
     UIManager:scheduleIn(delay, Shared.onTimer)
 end
@@ -586,7 +599,8 @@ local function refreshMenu(menu)
     pcall(menu.updateItems, menu)
 end
 
-local function onPullDone(res, manual)
+--- `token` is the one this check sent.
+local function onPullDone(res, manual, token)
     releaseAwake()
     local st = getState()
     local prev_kind = st.last_error_kind
@@ -597,6 +611,7 @@ local function onPullDone(res, manual)
     if ok_j and #entries > 0 then
         res, recovered = journal.merge(res, entries)
     end
+    rotate.settle(st, res, token)
     local actions = outcome.apply(st, res, os.time())
     save()
     pcall(jr.clear)
@@ -633,14 +648,21 @@ local function onPullDone(res, manual)
         if manual or (loud and actions.message_kind ~= prev_kind) then
             notify(_(actions.message))
         end
-    elseif manual and actions.new_books == 0 then
+    elseif manual and actions.new_books == 0 and res.status ~= "next_refused" then
         if res.status == "offline" then
             notify(_("No internet connection."), 3)
         else
             notify(_("No new books."), 3)
         end
     end
-    Shared.reschedule()
+    Shared.reschedule(false, res.status == "next_refused")
+    if res.status == "next_refused" and manual and not Shared.suspended then
+        -- Check now gets its answer with the old token, at once
+        Shared.startPull(true, true)
+        if bg.name() == "pull" then
+            return
+        end
+    end
     -- the daily update check rides on a successful inbox check (Wi-Fi is up)
     if res.status == "ok" and st.update_auto and update.due(st, os.time()) and not Shared.update_installed then
         UIManager:unschedule(Shared.onUpdateCheck)
@@ -649,10 +671,14 @@ local function onPullDone(res, manual)
     local menu = Shared.pull_menu
     Shared.pull_menu = nil
     refreshMenu(menu)
+    if res.status == "ok" and res.rotate == true then
+        Shared.rotateToken()
+    end
 end
 
---- Starts a pull. manual = true for Check now.
-function Shared.startPull(manual)
+--- Starts a pull. manual = true for Check now. again = true: the same Check
+-- now goes on, without a second notice.
+function Shared.startPull(manual, again)
     local st = getState()
     if not st.token then
         if manual then
@@ -683,8 +709,12 @@ function Shared.startPull(manual)
     schedule.started(st.sched, now)
     save()
 
+    local token = rotate.token(st)
+    if token ~= st.token and not nextTokenSaved() then
+        token = st.token -- a restart would not know the new one: do not use it up
+    end
     local snap = {
-        token = st.token,
+        token = token,
         base = apibase.current(st),
         candidate = st.api_base_candidate,
         folder = folder,
@@ -704,7 +734,7 @@ function Shared.startPull(manual)
     local ok, err = bg.start({
         name = "pull",
         task = function() return childPull(snap) end,
-        on_done = function(res) onPullDone(res, manual) end,
+        on_done = function(res) onPullDone(res, manual, token) end,
         -- once the child starts receiving a book: hold the device awake
         -- (once per pull; released when the pull ends or after the cap)
         on_poll = function()
@@ -734,7 +764,7 @@ function Shared.startPull(manual)
         end
         return
     end
-    if manual then
+    if manual and not again then
         notify(_("Checking toKindle Inbox…"), 2)
     end
 end
@@ -746,7 +776,9 @@ Shared.recoverJournal = safe("journal", function()
     end
     local ok, entries = pcall(journal.new(fsio, codec, journalPath()).load)
     if ok and #entries > 0 then
-        onPullDone({ status = "aborted" }, false)
+        -- a rotation starts only after the journal was cleared, so these
+        -- books came with the token that is in use now
+        onPullDone({ status = "aborted" }, false, rotate.token(getState()))
     end
 end)
 
@@ -1131,6 +1163,40 @@ local function startCall(what, snap_extra, on_done)
     })
 end
 
+--- After a check whose answer said that the token is due: asks for a new one
+-- (rotate.lua). Nothing is shown; whatever fails is tried again another day.
+function Shared.rotateToken()
+    local st = getState()
+    local now = os.time()
+    if not st.token or st.token_next or Shared.suspended or not rotate.due(st, now) then
+        return
+    end
+    -- counted at the start, so a failing ask is not repeated all day
+    st.rotate_asked = now
+    save()
+    local asked = rotate.token(st)
+    startCall("rotate", { token = asked }, safe("token rotation", function(res)
+        local cur = getState()
+        if not rotate.store(cur, res, asked) then
+            logger.info("tokindle: no new token:", res.kind or res.status)
+            return
+        end
+        save()
+        if not nextTokenSaved() then
+            logger.warn("tokindle: the new token could not be saved; the old one stays")
+            cur.token_next = nil
+            save()
+        end
+    end))
+end
+
+--- Stops a check or a token rotation, before the pairing is given up.
+local function stopTokenJobs()
+    if bg.name() == "pull" or bg.name() == "rotate" then
+        bg.cancel("aborted")
+    end
+end
+
 local function pairingFailed(res)
     if res.kind == "tls" then
         return _(outcome.MESSAGES.tls)
@@ -1170,6 +1236,7 @@ Shared.pairPoll = safe("pair poll", function()
         if approved then
             local st = getState()
             st.token = res.token
+            st.token_next = nil
             st.api_base_candidate = res.api_base and apibase.consider(st, res.api_base) or nil
             st.last_error, st.last_error_kind = nil, nil
             st.auth_fail = 0
@@ -1305,11 +1372,13 @@ local function startPairing()
 end
 
 --- Unpair: POST /v1/token/revoke with the old token, in the background.
+-- `tokens` (rotate.tokens): the second is tried if the server does not know
+-- the first.
 -- Best effort: only when Wi-Fi is already up (never turns it on), a few
 -- tries while another job finishes, and nothing is shown to the user.
 -- `after(res)`, if given, runs once at the end whatever happened: res is
 -- the child's result, or { kind = "not_run" } when no call was made.
-function Shared.revokeToken(token, base, tries, after)
+function Shared.revokeToken(tokens, base, tries, after)
     local function finish(res)
         if after then
             after(res or { kind = "not_run" })
@@ -1319,7 +1388,11 @@ function Shared.revokeToken(token, base, tries, after)
         finish()
         return
     end
-    local ok = startCall("revoke", { token = token, base = base }, safe("revoke result", function(res)
+    local ok = startCall("revoke", { token = tokens[1], base = base }, safe("revoke result", function(res)
+        if res.error == "invalid_token" and tokens[2] then
+            Shared.revokeToken({ tokens[2] }, base, 0, after)
+            return
+        end
         if res.kind ~= "ok" then
             logger.info("tokindle: token revoke did not go through:", res.kind)
         end
@@ -1328,7 +1401,7 @@ function Shared.revokeToken(token, base, tries, after)
     if not ok then
         if tries < 5 then
             UIManager:scheduleIn(2, function()
-                safe("revoke retry", Shared.revokeToken)(token, base, tries + 1, after)
+                safe("revoke retry", Shared.revokeToken)(tokens, base, tries + 1, after)
             end)
         else
             finish()
@@ -1349,13 +1422,11 @@ local function repair()
     if Shared.pairing then
         return
     end
-    if bg.name() == "pull" then
-        bg.cancel("aborted")
-    end
-    local token, base = st.token, apibase.current(st)
-    Shared.revokeToken(token, base, 0, safe("re-pair revoked", function(res)
+    stopTokenJobs()
+    local token, base = rotate.token(st), apibase.current(st)
+    Shared.revokeToken(rotate.tokens(st), base, 0, safe("re-pair revoked", function(res)
         local cur = getState()
-        if res.kind == "ok" and cur.token == token then
+        if res.kind == "ok" and rotate.token(cur) == token then
             settings.unpair(cur)
             save()
             Shared.reschedule()
@@ -1576,13 +1647,11 @@ local function unpairDevice(touchmenu_instance)
         text = _("Unpair this device? Books already delivered stay on the device. Books still waiting on the server for this device are removed. If this device is offline, also remove it at tokindle.in."),
         ok_text = _("Unpair"),
         ok_callback = safe("unpair ok", function()
-            if bg.name() == "pull" then
-                bg.cancel("aborted")
-            end
+            stopTokenJobs()
             local st = getState()
             -- retire the token on the server too (best effort, background)
             if st.token then
-                Shared.revokeToken(st.token, apibase.current(st), 0, safe("unpair revoke", function(res)
+                Shared.revokeToken(rotate.tokens(st), apibase.current(st), 0, safe("unpair revoke", function(res)
                     if res.kind ~= "ok" then
                         -- offline or the call failed: the server still
                         -- holds the device, its seat and its books
@@ -1737,9 +1806,7 @@ function Plugin:onSuspend()
         -- suspend or code expiry; stop it (start again after wake-up)
         stopPairing()
         -- Wi-Fi goes down with the device; stop now and resume the .part later
-        if bg.name() == "pull" then
-            bg.cancel("aborted")
-        end
+        stopTokenJobs()
     end)()
 end
 

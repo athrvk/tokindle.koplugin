@@ -165,6 +165,15 @@ plugin adds its entries back after the next check.
 - No redirects are followed and an HTTP proxy is refused, so the device token
   is only ever sent to the verified server.
 - The token is kept in `koreader/settings/tokindle.lua` and is never logged.
+- The token replaces itself about once a month, so a copy of an old settings
+  file stops working. You do not have to do anything: the server says when it
+  is time, the plugin gets a new token after a check, and the old one stays
+  until the new one has worked once. A lost connection or a restart in
+  between does not unpair the device.
+- If you restore an old backup of the settings file, or copy it to a second
+  device, the server may see an old token again. It then stops the
+  connection and sends you an email; pair the device again. A device that has
+  not been used for a year also has to be paired again.
   An outage or a proxy error page never unpairs the device; only the server's
   `token_revoked` answer does.
 - File names are built on the device from the title and authors; a path or
@@ -193,6 +202,7 @@ dependencies; `main.lua` and `tokindle/bg.lua` are the KOReader glue.
 | `itemfail.lua` | holds a book back after a failed file check |
 | `journal.lua` | saved books survive a stopped check |
 | `outcome.lua` | applies a check's result to the settings |
+| `rotate.lua` | swaps the token for a new one without losing the pairing |
 | `schedule.lua` | debounce and backoff |
 | `apibase.lua` | server-address rules |
 | `calibremeta.lua` | the `metadata.calibre` entry |

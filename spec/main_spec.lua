@@ -19,6 +19,8 @@ local function reset_env()
         home = H.tmpdir(),
         reader_settings = {},
         online = true,
+        disk = {},           -- the settings file: { main, old, mtime }
+        log = {},            -- every logger line
     }
     env.dirs[env.home] = true
     env.dirs[env.settings_dir] = true
@@ -39,6 +41,13 @@ local function class(base)
         return o
     end
     return base
+end
+
+local function deep_copy(v)
+    if type(v) ~= "table" then return v end
+    local c = {}
+    for k, x in pairs(v) do c[k] = deep_copy(x) end
+    return c
 end
 
 local function install_stubs()
@@ -91,7 +100,19 @@ local function install_stubs()
         return {
             open = function(_, path)
                 env.settings_path = path
-                return H.fake_store()
+                -- as KOReader's LuaSettings: flush() moves a file older than
+                -- 60 s to .old, writes in place and reports no error; open()
+                -- falls back to .old when the file is unreadable
+                local store = H.fake_store(deep_copy(env.disk.main or env.disk.old))
+                function store:flush()
+                    local disk = env.disk
+                    if disk.main and disk.mtime < os.time() - 60 then
+                        disk.old, disk.main = disk.main, nil
+                    end
+                    disk.main = not env.disk_full and deep_copy(self.data) or nil
+                    disk.mtime = os.time()
+                end
+                return store
             end,
         }
     end
@@ -168,9 +189,15 @@ local function install_stubs()
     end
     preload["logger"] = function()
         local l = {}
-        l.warn = function(...) env.warned = table.concat({ ... }, " ") end
-        l.info = function() end
-        l.dbg = function() end
+        local function line(...)
+            local t = {}
+            for i = 1, select("#", ...) do t[i] = tostring((select(i, ...))) end
+            env.log[#env.log + 1] = table.concat(t, " ")
+            return env.log[#env.log]
+        end
+        l.warn = function(...) env.warned = line(...) end
+        l.info = line
+        l.dbg = line
         return l
     end
     preload["rapidjson"] = function()
@@ -186,6 +213,7 @@ local function install_stubs()
             runWhenOnline = function(_, cb) if env.online then cb() end end,
             isWifiOn = function() return not env.wifi_off end,
             isConnected = function() return true end,
+            isOnline = function() return true end,
         }
     end
     _G.G_reader_settings = {
@@ -193,10 +221,8 @@ local function install_stubs()
     }
 end
 
---- Delivers a child result for job fd and runs the poll timers.
-local function finish_child(fd, result)
-    env.pipes[fd] = H.json.encode(result)
-    env.done[fd] = true
+--- Runs the poll timers.
+local function run_polls()
     for _ = 1, 5 do
         local idx
         for i, s in ipairs(env.scheduled) do
@@ -206,6 +232,13 @@ local function finish_child(fd, result)
         local s = table.remove(env.scheduled, idx)
         s.f()
     end
+end
+
+--- Delivers a child result for job fd and runs the poll timers.
+local function finish_child(fd, result)
+    env.pipes[fd] = H.json.encode(result)
+    env.done[fd] = true
+    run_polls()
 end
 
 local function texts()
@@ -282,6 +315,14 @@ local function take(seconds)
     for i, s in ipairs(env.scheduled) do
         if s.s == seconds then return table.remove(env.scheduled, i) end
     end
+end
+
+local function with_clock(offset, fn)
+    local real = os.time
+    os.time = function(t) if t then return real(t) end return real() + offset end
+    local ok, err = pcall(fn)
+    os.time = real
+    assert(ok, err)
 end
 
 T.describe("main.lua (stubbed KOReader)", function()
@@ -975,14 +1016,6 @@ T.describe("main.lua updates (stubbed KOReader)", function()
         check.f()
         finish_child(#env.child_fns, res)
     end
-    local function with_clock(offset, fn)
-        local real = os.time
-        os.time = function(t) if t then return real(t) end return real() + offset end
-        local ok, err = pcall(fn)
-        os.time = real
-        assert(ok, err)
-    end
-
     T.it("checks after a successful pull, once a day, and offers a newer version", function()
         local _, menu = load_plugin()
         local items = pair(menu)
@@ -1309,3 +1342,478 @@ T.describe("main.lua updates (stubbed KOReader)", function()
         T.eq(last().text, "An update is still being installed. Try again in a few minutes.")
     end)
 end)
+
+-- The children really run here (main.lua's child side, api.lua, pull.lua),
+-- against a stand-in for the server that follows the rotation contract.
+T.describe("main.lua token rotation (stubbed KOReader and server)", function()
+    local DAY = 86400
+
+    local function new_server()
+        local s = { current = "tok-0", previous = {}, issued = 0, due = true, seen = {} }
+        -- fail[path] = function(token, answer) -> code, body | nil, err
+        s.fail = {}
+        local function refuse(token)
+            if s.revoked then return 401, { error = "token_revoked" } end
+            if token == s.current then return nil end
+            if token == s.next then
+                s.previous[s.current] = os.time()
+                s.current, s.next, s.due = s.next, nil, false
+                return nil
+            end
+            local replaced = s.previous[token]
+            if not replaced then return 401, { error = "invalid_token" } end
+            if os.time() - replaced > DAY then
+                s.revoked = true
+                return 401, { error = "token_revoked" }
+            end
+            return nil
+        end
+        local function answer(path, token)
+            local code, body = refuse(token)
+            if code then return code, body end
+            if path == "/v1/token/rotate" then
+                if token ~= s.current then return 409, { error = "stale_token" } end
+                if not s.due then return 200, { rotated = false } end
+                s.issued = s.issued + 1
+                s.next = "tok-" .. s.issued
+                return 200, { rotated = true, token = s.next }
+            elseif path == "/v1/token/revoke" then
+                s.revoked = true
+            end
+            return 204
+        end
+        function s.transport(req)
+            local path = req.url:gsub("^https://[^/]+", "")
+            local token = (req.headers.authorization or ""):match("^Bearer (.+)$")
+            s.seen[#s.seen + 1] = path .. " " .. tostring(token)
+            local code, body
+            if s.fail[path] then
+                code, body = s.fail[path](token, answer)
+                if not code then return nil, body end
+            else
+                code, body = answer(path, token)
+            end
+            local headers = {}
+            if s.due and code >= 200 and code < 300 then
+                headers["x-tokindle-rotate"] = "1"
+            end
+            if body then
+                req.sink_for(code, headers)(type(body) == "string" and body or H.json.encode(body))
+            end
+            return code, headers
+        end
+        function s.last() return s.seen[#s.seen] end
+        function s.asks()
+            local n = 0
+            for _, l in ipairs(s.seen) do if l:find("/v1/token/rotate", 1, true) then n = n + 1 end end
+            return n
+        end
+        return s
+    end
+
+    --- Starts the plugin; with `old` (an env), on its files and its server.
+    local function start(old, disk)
+        local p, menu = load_plugin({ before = function(e)
+            if old then
+                for _, k in ipairs({ "disk", "settings_dir", "home", "dirs", "server", "log" }) do
+                    e[k] = old[k]
+                end
+            else
+                e.server = new_server()
+                e.disk = { main = disk, mtime = os.time() - 3600 }
+            end
+            package.loaded["tokindle/transport"] = { new = function() return e.server.transport end }
+            for _, name in ipairs({ "socket.http", "ssl.https", "ssl", "socket", "socket.url", "ltn12", "util" }) do
+                package.loaded[name] = {}
+            end
+            package.loaded["socketutil"] = { set_timeout = function() end }
+            package.loaded["ffi/sha2"] = H.fake_sha2
+        end })
+        return p, menu.tokindle.sub_item_table_func()
+    end
+    local function restart() return start(env) end
+    --- A paired device (more settings in `disk`) and its server.
+    local function paired(disk)
+        disk = disk or {}
+        disk.token = "tok-0"
+        return start(nil, disk)
+    end
+
+    --- Runs the newest child to its end and delivers its result.
+    local function run_child()
+        local fd = #env.child_fns
+        env.child_fns[fd](nil, fd)
+        env.done[fd] = true
+        run_polls()
+    end
+    --- A whole Check now. A rotation job that it starts is left running.
+    local function check(items)
+        find_item(items, "Check now").callback()
+        run_child()
+    end
+    local function saved() return env.disk.main or env.disk.old or {} end
+    --- Both token slots as a restart would find them.
+    local function slots() return tostring(saved().token) .. " " .. tostring(saved().token_next) end
+    --- Nothing on the screen but the usual words of Check now.
+    local function quiet()
+        for _, w in ipairs(env.shown) do
+            T.ok(w.text == "No new books." or w.text == "Checking toKindle Inbox…", "shown: " .. tostring(w.text))
+        end
+    end
+    --- No token in the log, on the screen or in another file.
+    local function no_leak()
+        for _, l in ipairs(env.log) do T.no(l:find("tok-", 1, true), l) end
+        T.no(texts():find("tok-", 1, true))
+        T.ok(H.sh("! grep -rq tok- " .. H.q(env.settings_dir)), "no token in the other files")
+    end
+    local function journal_a_book()
+        H.write(env.settings_dir .. "/tokindle_journal.json",
+            '[{"id":"j1","path":"' .. env.home .. '/X.epub","uuid":"u","title":"X","authors":["A"],"size":1}]')
+    end
+
+    T.it("the hint leads to one ask; the first use of the new token makes it the token", function()
+        local _, items = paired()
+        check(items)
+        T.eq(env.server.last(), "/v1/inbox tok-0")
+        run_child()
+        T.eq(env.server.last(), "/v1/token/rotate tok-0")
+        T.eq(slots(), "tok-0 tok-1", "the old token stays until the new one worked")
+        check(items)
+        T.eq(env.server.last(), "/v1/inbox tok-1")
+        T.eq(slots(), "tok-1 nil")
+        check(items)
+        T.eq(env.server.last(), "/v1/inbox tok-1")
+        T.eq(env.server.asks(), 1)
+        T.eq(#env.child_fns, 4)
+        quiet()
+        no_leak()
+    end)
+
+    T.it("no ask without the hint, or after a check that failed or was stopped", function()
+        local p, items = paired()
+        env.server.due = false
+        check(items)
+        T.eq(#env.child_fns, 1)
+        env.server.due = true
+        env.server.fail["/v1/inbox"] = function() return 503, { error = "busy" } end
+        check(items)
+        T.eq(#env.child_fns, 2)
+        -- the list answered (with the hint), but a book did not come through
+        env.server.fail["/v1/inbox"] = function()
+            return 200, { items = { { id = "i1", title = "B", format = "epub", size = 3,
+                sha256 = string.rep("a", 64) } } }
+        end
+        env.server.fail["/v1/inbox/i1/file"] = function() return 503, { error = "busy" } end
+        check(items)
+        T.eq(env.server.last(), "/v1/inbox/i1/file tok-0")
+        T.eq(#env.child_fns, 3)
+        env.server.fail = {}
+        find_item(items, "Check now").callback()
+        env.child_fns[4](nil, 4)
+        p:onSuspend()
+        run_polls()
+        T.eq(#env.child_fns, 4)
+        T.eq(saved().rotate_asked, nil)
+    end)
+
+    T.it("no ask while a new token still waits for its first use", function()
+        local _, items = paired({ token_next = "tok-1" })
+        env.disk_full = true
+        env.disk.mtime = os.time()
+        env.disk.old = { token = "tok-0" }
+        check(items)
+        T.eq(env.server.last(), "/v1/inbox tok-0")
+        T.eq(#env.child_fns, 1)
+    end)
+
+    T.it("a restart between every two steps never loses the pairing", function()
+        local _, items = paired()
+        check(items) -- the ask has started
+        _, items = restart() -- and nobody hears the answer
+        T.eq(slots(), "tok-0 nil")
+        check(items)
+        T.eq(#env.child_fns, 1, "one ask a day, also after a restart")
+        with_clock(DAY + 60, function()
+            check(items)
+            run_child()
+            T.eq(slots(), "tok-0 tok-1")
+            _, items = restart() -- stored, not used yet
+            find_item(items, "Check now").callback()
+            env.child_fns[1](nil, 1) -- used, and nobody hears the answer
+            T.eq(env.server.current, "tok-1")
+            _, items = restart()
+            T.eq(slots(), "tok-0 tok-1")
+            check(items)
+            T.eq(env.server.last(), "/v1/inbox tok-1")
+            T.eq(slots(), "tok-1 nil")
+            _, items = restart()
+        end)
+        with_clock(3 * DAY, function()
+            check(items)
+            T.eq(env.server.last(), "/v1/inbox tok-1")
+        end)
+        T.no(env.server.revoked)
+        no_leak()
+    end)
+
+    T.it("a lost reply: the old token goes on, and the next day's ask gets another one", function()
+        local _, items = paired()
+        env.server.fail["/v1/token/rotate"] = function(token, answer)
+            answer("/v1/token/rotate", token)
+            return nil, "timeout"
+        end
+        check(items)
+        run_child()
+        T.eq(slots(), "tok-0 nil")
+        env.server.fail = {}
+        check(items)
+        T.eq(env.server.last(), "/v1/inbox tok-0")
+        T.eq(#env.child_fns, 3, "not asked again the same day")
+        with_clock(DAY + 60, function()
+            check(items)
+            run_child()
+            T.eq(slots(), "tok-0 tok-2")
+            check(items)
+            T.eq(slots(), "tok-2 nil")
+        end)
+        quiet()
+    end)
+
+    T.it("an old server (404) and any other answer without a token: silent, once a day", function()
+        for _, a in ipairs({ { 404, { error = "not_found" } }, { 429, { error = "rate_limited" } },
+            { 503, "<html>" }, { 200, "<html>" }, { 409, { error = "stale_token" } },
+            { 401, { error = "token_revoked" } }, { 200, { rotated = false } }, { 200, { rotated = true } },
+            { 200, { rotated = true, token = "tok-x\r\nx-evil: 1" } } }) do
+            local _, items = paired()
+            env.server.fail["/v1/token/rotate"] = function() return a[1], a[2] end
+            check(items)
+            run_child()
+            check(items)
+            T.eq(env.server.last(), "/v1/inbox tok-0")
+            T.eq(slots(), "tok-0 nil", a[1])
+            T.eq(env.server.asks(), 1)
+            T.eq(saved().last_error, nil)
+            quiet()
+            no_leak()
+        end
+    end)
+
+    T.it("a clock that jumped back does not block the ask", function()
+        local _, items = paired({ rotate_asked = os.time() + 400 * DAY })
+        check(items)
+        run_child()
+        T.eq(slots(), "tok-0 tok-1")
+    end)
+
+    T.it("a new token that did not reach the disk is dropped, never used", function()
+        local _, items = paired()
+        check(items)
+        env.disk_full = true
+        run_child()
+        T.eq(slots(), "tok-0 nil")
+        env.disk_full = false
+        check(items)
+        T.eq(env.server.last(), "/v1/inbox tok-0")
+        T.eq(env.server.current, "tok-0")
+        T.eq(slots(), "tok-0 nil")
+        quiet()
+        no_leak()
+    end)
+
+    T.it("a disk that fills up right before the first use: the old token is sent", function()
+        local _, items = paired()
+        check(items)
+        run_child()
+        T.eq(slots(), "tok-0 tok-1")
+        env.disk_full = true
+        check(items)
+        T.eq(slots(), "tok-0 nil", "what a restart would find now")
+        T.eq(env.server.last(), "/v1/inbox tok-0")
+        T.eq(env.server.current, "tok-0")
+        env.disk_full = false
+        check(items)
+        T.eq(env.server.last(), "/v1/inbox tok-1", "back on the disk: used")
+        T.eq(slots(), "tok-1 nil")
+    end)
+
+    T.it("first use refused (invalid_token), Check now: the old token answers, nothing is shown", function()
+        local _, items = paired({ token_next = "tok-gone" })
+        env.server.due = false
+        local m = { updates = 0 }
+        function m:updateItems() self.updates = self.updates + 1 end
+        find_item(items, "Check now").callback(m)
+        run_child()
+        T.eq(env.server.last(), "/v1/inbox tok-gone")
+        T.eq(slots(), "tok-0 nil")
+        T.eq(saved().auth_fail, 0)
+        T.eq(saved().last_error, nil)
+        T.eq(m.updates, 0)
+        T.eq(#env.child_fns, 2, "checked again at once")
+        run_child()
+        T.eq(env.server.last(), "/v1/inbox tok-0")
+        T.eq(m.updates, 1, "the menu follows the real end")
+        T.eq(#env.shown, 2, "Checking, then No new books")
+        quiet()
+        no_leak()
+    end)
+
+    T.it("first use refused, automatic check: tried again after the debounce", function()
+        local p = paired({ token_next = "tok-gone", interval_min = 180 })
+        p:onNetworkConnected()
+        take(5).f()
+        run_child()
+        T.eq(slots(), "tok-0 nil")
+        T.eq(#env.child_fns, 1)
+        local retry = take(60)
+        T.ok(retry, "soon, not after the 3 h interval")
+        with_clock(61, function()
+            retry.f()
+            run_child()
+        end)
+        T.eq(env.server.seen[2], "/v1/inbox tok-0")
+        T.eq(saved().auth_fail, 0)
+        T.eq(#env.shown, 0)
+    end)
+
+    T.it("first use refused with the hourly budget used up: the retry waits for room", function()
+        local recent = {}
+        for i = 1, 7 do recent[i] = os.time() - 600 end
+        local p = paired({ token_next = "tok-gone", sched = { recent = recent } })
+        p:onNetworkConnected()
+        take(5).f()
+        run_child()
+        T.eq(slots(), "tok-0 nil")
+        T.eq(take(60), nil)
+        local timer
+        for _, s in ipairs(env.scheduled) do if s.s > 2900 and s.s <= 3000 then timer = s end end
+        T.ok(timer, "when the oldest check leaves the hour")
+    end)
+
+    T.it("token_revoked on the new token unpairs, as today", function()
+        local _, items = paired({ token_next = "tok-1" })
+        env.server.revoked = true
+        check(items)
+        T.ok(texts():find("This device was unpaired", 1, true))
+        T.eq(slots(), "nil nil")
+    end)
+
+    T.it("offline, 429, 5xx and proxy pages on the new token change nothing", function()
+        local _, items = paired({ token_next = "tok-1" })
+        env.server.next = "tok-1"
+        for _, a in ipairs({ { nil, "host not found" }, { nil, "timeout" }, { 429, { error = "rate_limited" } },
+            { 502, "<html>" }, { 401, "<html>" }, { 403, { error = "device_paused" } }, { 200, "<html>" } }) do
+            env.server.fail["/v1/inbox"] = function() return a[1], a[2] end
+            check(items)
+            T.eq(env.server.last(), "/v1/inbox tok-1")
+            T.eq(slots(), "tok-0 tok-1", a[2])
+        end
+        env.server.fail = {}
+        check(items)
+        T.eq(slots(), "tok-1 nil")
+    end)
+
+    T.it("a stopped check: no answer changes nothing, a saved book is an answer", function()
+        local p, items = paired({ token_next = "tok-1" })
+        find_item(items, "Check now").callback()
+        p:onSuspend()
+        run_polls()
+        T.eq(slots(), "tok-0 tok-1")
+        p:onResume()
+        find_item(items, "Check now").callback()
+        journal_a_book()
+        p:onSuspend()
+        run_polls()
+        T.eq(slots(), "tok-1 nil")
+        -- KOReader itself ended in the middle of the check
+        paired({ token_next = "tok-1" })
+        journal_a_book()
+        restart()
+        take(3).f()
+        T.eq(slots(), "tok-1 nil")
+        T.no(H.exists(env.settings_dir .. "/tokindle_journal.json"))
+    end)
+
+    T.it("suspend during the ask stops it; it asks again the next day", function()
+        local p, items = paired()
+        check(items)
+        T.eq(#env.child_fns, 2)
+        env.child_fns[2](nil, 2) -- the answer is in the pipe, not read yet
+        p:onSuspend()
+        T.eq(env.done[2], true, "the child is stopped")
+        run_polls()
+        T.eq(slots(), "tok-0 nil")
+        p:onResume()
+        check(items)
+        T.eq(env.server.last(), "/v1/inbox tok-0")
+        T.eq(#env.child_fns, 3)
+        with_clock(DAY + 60, function()
+            check(items)
+            run_child()
+            T.eq(slots(), "tok-0 tok-2")
+        end)
+    end)
+
+    T.it("Unpair revokes the token in use and clears both slots", function()
+        local _, items = paired({ token_next = "tok-1" })
+        env.server.next = "tok-1"
+        find_item(items, "Unpair").callback()
+        env.shown[#env.shown].ok_callback()
+        T.eq(slots(), "nil nil")
+        run_child()
+        T.eq(env.server.last(), "/v1/token/revoke tok-1")
+        T.ok(env.server.revoked)
+        T.eq(#env.child_fns, 1)
+        T.no(texts():find("could not be reached", 1, true))
+    end)
+
+    T.it("Unpair when the server does not know the new token: the old one is revoked", function()
+        local _, items = paired({ token_next = "tok-gone" })
+        find_item(items, "Unpair").callback()
+        env.shown[#env.shown].ok_callback()
+        run_child()
+        run_child()
+        T.eq(env.server.last(), "/v1/token/revoke tok-0")
+        T.ok(env.server.revoked)
+        T.no(texts():find("could not be reached", 1, true))
+        no_leak()
+    end)
+
+    T.it("Unpair during the ask: the answer is not kept", function()
+        local _, items = paired()
+        check(items)
+        env.child_fns[2](nil, 2)
+        find_item(items, "Unpair").callback()
+        env.shown[#env.shown].ok_callback()
+        run_polls()
+        T.eq(slots(), "nil nil")
+        T.eq(#env.child_fns, 3, "the revoke follows")
+        run_child()
+        T.eq(env.server.last(), "/v1/token/revoke tok-0")
+    end)
+
+    T.it("Pair again clears both slots, also when the old pairing could not be revoked", function()
+        for _, revoke_works in ipairs({ true, false }) do
+            local _, items = paired({ token_next = "tok-1" })
+            env.server.next = "tok-1"
+            find_item(settings_of(items), "Pair again").callback()
+            env.shown[#env.shown].ok_callback()
+            if not revoke_works then
+                env.server.fail["/v1/token/revoke"] = function() return nil, "timeout" end
+            end
+            run_child()
+            T.eq(env.server.last(), "/v1/token/revoke tok-1")
+            T.eq(slots(), revoke_works and "nil nil" or "tok-0 tok-1")
+            finish_child(#env.child_fns, { kind = "ok", device_code = "dc", user_code = "123456",
+                verify_url = "https://tokindle.in/connect?code=123456", interval = 5, expires_in = 600 })
+            take(5).f()
+            finish_child(#env.child_fns, { kind = "ok", state = "approved", token = "tok-new" })
+            T.eq(slots(), "tok-new nil")
+        end
+    end)
+end)
+
+-- later spec files load the real ones
+for _, name in ipairs({ "tokindle/transport", "socketutil", "socket.http", "ssl.https", "ssl", "socket",
+    "socket.url", "ltn12", "util", "ffi/sha2" }) do
+    package.loaded[name] = nil
+end
