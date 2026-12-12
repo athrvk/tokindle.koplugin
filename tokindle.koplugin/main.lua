@@ -44,7 +44,7 @@ local outcome = require("tokindle/outcome")
 local schedule = require("tokindle/schedule")
 local settings = require("tokindle/settings")
 
-local VERSION = "0.1.0"
+local VERSION = "0.1.1"
 
 -- JSON codec backed by KOReader's rapidjson binding.
 local codec = {
