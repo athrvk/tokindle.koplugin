@@ -21,6 +21,8 @@ trap widget cancels the task on the first tap).
 local M = {}
 
 M.job = nil
+-- A gap between two polls longer than this (seconds) is taken as sleep.
+M.SLEEP_GAP = 60
 
 local deps -- set by M.init
 
@@ -67,6 +69,15 @@ poll = function()
     if now < job.started then
         job.started = now -- wall clock went back
     end
+    -- Polls come every few seconds. A much longer gap means the device
+    -- slept (the child was frozen too) or the UI was blocked: that time
+    -- does not count, so a child is not killed on the first poll at wake.
+    local gap = now - (job.last_poll or now)
+    if gap > M.SLEEP_GAP then
+        job.started = job.started + gap
+        job.resumed_at = now
+    end
+    job.last_poll = now
 
     local done = ffiutil.isSubProcessDone(job.pid)
     if job.fd then
@@ -90,7 +101,7 @@ poll = function()
     end
 
     if not done and not job.killed then
-        local last = job.started
+        local last = math.max(job.started, job.resumed_at or 0)
         local hb = heartbeat_time(job.hb_path)
         if hb and hb > last and hb <= now + 60 then
             last = hb
@@ -154,6 +165,7 @@ function M.start(opts)
         pid = pid,
         fd = fd,
         started = os.time(),
+        last_poll = os.time(),
         hb_path = opts.hb_path,
         idle_timeout = opts.idle_timeout or 300,
         hard_timeout = opts.hard_timeout or 3 * 3600,
