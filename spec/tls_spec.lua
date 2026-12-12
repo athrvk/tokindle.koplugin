@@ -72,7 +72,16 @@ local function fakes(peer_names, opts)
 
     local tcp_mt = { __index = {} }
     function tcp_mt.__index:settimeout(t) log.tcp_timeout = t return 1 end
-    function tcp_mt.__index:connect(h, p) log.connect = h .. ":" .. p return 1 end
+    function tcp_mt.__index:connect(h, p)
+        -- like LuaSocket: a socket whose connect timed out cannot be used again
+        if self.used then return nil, "Operation already in progress" end
+        self.used = true
+        log.connect = h .. ":" .. p
+        log.tried = log.tried or {}
+        log.tried[#log.tried + 1] = h .. " " .. tostring(log.tcp_timeout)
+        if opts.dead and opts.dead[h] then return nil, "timeout" end
+        return 1
+    end
     function tcp_mt.__index:close() log.closed = log.closed + 1 return 1 end
 
     local socket = {
@@ -82,6 +91,13 @@ local function fakes(peer_names, opts)
             return ok
         end,
     }
+    if opts.addresses then
+        socket.dns = { getaddrinfo = function()
+            local out = {}
+            for i, a in ipairs(opts.addresses) do out[i] = { family = "inet", addr = a } end
+            return out
+        end }
+    end
     local ssl = {
         wrap = function(_, params)
             log.params = params
@@ -125,6 +141,34 @@ T.describe("creator", function()
         T.no(ok)
         T.eq(err[1], "certificate verify failed")
         T.ok(log.closed >= 1)
+    end)
+    T.it("an address that does not answer is skipped: the next one gets a fresh socket", function()
+        local socket, ssl, log = fakes({ "api.tokindle.in" },
+            { addresses = { "10.0.0.1", "10.0.0.2", "10.0.0.3" }, dead = { ["10.0.0.1"] = true } })
+        local create = tls.creator({ socket = socket, ssl = ssl, cafile = "x", timeout = function() return 15 end })
+        local conn = create()
+        T.eq(conn:connect("api.tokindle.in", 443), 1)
+        T.eq(table.concat(log.tried, ","), "10.0.0.1 5,10.0.0.2 5")
+        T.eq(log.closed, 1, "the dead socket is closed")
+        T.eq(log.sni, "api.tokindle.in", "still the name, not the address")
+        T.eq(log.tls_timeout, 15, "the short wait is for connecting only")
+    end)
+    T.it("no address answers: the error is a timeout and nothing stays open", function()
+        local socket, ssl, log = fakes({ "api.tokindle.in" },
+            { addresses = { "10.0.0.1", "10.0.0.2" }, dead = { ["10.0.0.1"] = true, ["10.0.0.2"] = true } })
+        local create = tls.creator({ socket = socket, ssl = ssl, cafile = "x", timeout = function() return 15 end })
+        local conn = create()
+        local ok, err = pcall(conn.connect, conn, "api.tokindle.in", 443)
+        T.no(ok)
+        T.eq(err[1], "timeout")
+        T.eq(log.closed, 2)
+    end)
+    T.it("a single address keeps the full timeout", function()
+        local socket, ssl, log = fakes({ "api.tokindle.in" }, { addresses = { "10.0.0.1" } })
+        local create = tls.creator({ socket = socket, ssl = ssl, cafile = "x", timeout = function() return 15 end })
+        local conn = create()
+        T.eq(conn:connect("api.tokindle.in", 443), 1)
+        T.eq(log.tried[1], "10.0.0.1 15")
     end)
     T.it("never sets verify to none", function()
         T.eq(tls.PARAMS.verify, "peer")
