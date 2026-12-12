@@ -765,6 +765,7 @@ local function startUpdateJob(what, extra, on_done)
                 if Shared.awake and Shared.awake.held then
                     releaseAwake()
                 end
+                snap.hold_tried = false -- hold again after the wake
                 return
             end
             if not (Shared.awake and Shared.awake.held) and not snap.hold_tried then
