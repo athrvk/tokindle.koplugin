@@ -103,7 +103,6 @@ local Shared = {
     pull_menu = nil,   -- touch menu that started Check now, refreshed when it ends
     meta_seen = nil,   -- mtime of the Calibre metadata file after the last pass
     resume_tries = 0,  -- wake checks that found Wi-Fi still down
-    offer_pending = nil, -- an update was only announced, because a book was open
 }
 
 local function settingsDir()
@@ -469,6 +468,7 @@ local function unscheduleAll()
     UIManager:unschedule(Shared.onNetworkCheck)
     UIManager:unschedule(Shared.recoverJournal)
     UIManager:unschedule(Shared.onUpdateCheck)
+    UIManager:unschedule(Shared.offerAfterBook)
 end
 
 --- (Re)arms the one periodic timer. With keep = true, an armed timer is
@@ -903,6 +903,8 @@ function Shared.installUpdate()
             { release = rel, live = Shared.plugin_path, zip_path = updateZipPath(), lock_path = updateLockPath() },
             safe("update result", function(res) onUpdateInstalled(res, rel) end))
         if ok then
+            getState().update_ask = nil -- answered from the menu
+            save()
             notify(_("Downloading the update…"), 2)
         else
             notify(_("Busy, try again in a moment."), 3)
@@ -911,7 +913,8 @@ function Shared.installUpdate()
 end
 
 local function offerUpdate(rel)
-    Shared.offer_pending = nil
+    getState().update_ask = nil
+    save()
     local ConfirmBox = require("ui/widget/confirmbox")
     UIManager:show(ConfirmBox:new{
         text = T(_("toKindle %1 is available (you have %2). Update now?"), rel.version, VERSION),
@@ -930,18 +933,32 @@ local function offerUpdate(rel)
     })
 end
 
---- The box that a notification stood in for while a book was open. Runs
--- shortly after the file browser is back.
+--- The box that a notification stood in for while a book was open
+-- (st.update_ask). Runs shortly after the file browser is back.
 Shared.offerAfterBook = safe("offer after book", function()
     -- another book, or sleep, came first: the next return here asks
-    if not Shared.offer_pending or reading() or Shared.suspended then return end
-    Shared.offer_pending = nil
+    if not getState().update_ask or reading() or Shared.suspended then return end
+    if bg.busy() then
+        -- "Update" could only answer "Busy" now
+        Shared.queueOffer(30)
+        return
+    end
     local st = getState()
     local rel = update.available(st, VERSION)
     if rel and not Shared.update_installed and update.should_offer(st, rel.version, os.time()) then
         offerUpdate(rel)
+    else
+        st.update_ask = nil
+        save()
     end
 end)
+
+function Shared.queueOffer(seconds)
+    UIManager:unschedule(Shared.offerAfterBook)
+    if getState().update_ask and not reading() then
+        UIManager:scheduleIn(seconds, Shared.offerAfterBook)
+    end
+end
 
 local function onUpdateChecked(res, manual)
     local menu = Shared.update_menu
@@ -972,7 +989,8 @@ local function onUpdateChecked(res, manual)
         elseif not Shared.suspended and update.should_offer(st, rel.version, now) then
             if reading() then
                 -- no box over the page: say it, and ask once the book is closed
-                Shared.offer_pending = true
+                st.update_ask = true
+                save()
                 notifyQuietly(T(_("toKindle %1 is available"), rel.version))
             else
                 offerUpdate(rel)
@@ -1654,11 +1672,7 @@ function Plugin:init()
         Shared.reschedule(true)
         UIManager:unschedule(Shared.recoverJournal)
         UIManager:scheduleIn(3, Shared.recoverJournal)
-        UIManager:unschedule(Shared.offerAfterBook)
-        if Shared.offer_pending and not reading() then
-            -- let the file browser draw first
-            UIManager:scheduleIn(2, Shared.offerAfterBook)
-        end
+        Shared.queueOffer(2) -- let the file browser draw first
     end)
     if not ok then
         logger.warn("tokindle: init failed:", err)
@@ -1685,6 +1699,7 @@ function Plugin:onResume()
         UIManager:scheduleIn(10, Shared.onResumeCheck)
         UIManager:unschedule(Shared.recoverJournal)
         UIManager:scheduleIn(3, Shared.recoverJournal)
+        Shared.queueOffer(2)
         Shared.reschedule()
     end)()
 end

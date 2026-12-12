@@ -29,6 +29,7 @@ M.KEY_LIST = {
     "update_checked",       -- time of the last update check
     "update_available",     -- release record of a newer version, or nil
     "update_snooze",        -- { version, till }: "Not now"
+    "update_ask",           -- true: announced over an open book, still to ask
 }
 local KEY_LIST = M.KEY_LIST
 
@@ -94,6 +95,9 @@ function M.load(store)
     end
     if type(st.update_snooze) ~= "table" then
         st.update_snooze = nil
+    end
+    if st.update_ask ~= true then
+        st.update_ask = nil
     end
     return st
 end
