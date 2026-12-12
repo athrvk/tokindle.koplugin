@@ -44,6 +44,7 @@ local outcome = require("tokindle/outcome")
 local schedule = require("tokindle/schedule")
 local settings = require("tokindle/settings")
 local update = require("tokindle/update")
+local updateio = require("tokindle/updateio")
 -- The child-side modules are loaded here too, not first in the child: the
 -- child is a fork and inherits them. After an update has swapped the plugin
 -- folder, checks before the restart then still run this version's code
@@ -366,122 +367,35 @@ local function childCall(snap, what)
     return client:pair_poll(snap.device_code)
 end
 
---- File system for update.lua (swap, rollback, unpack). Also used in the
--- UI process to clean up after a stopped install.
+--- update.lua's file system on KOReader's lfs (also used in the UI
+-- process to repair the folders after a stopped install).
 local function updateFs()
-    return {
-        kind = function(p)
-            local m = lfs.symlinkattributes(p, "mode")
-            if m == "directory" or m == "link" then
-                return m
-            end
-            return m and "file" or nil
-        end,
-        is_dir = function(p) return isDir(p) end,
-        exists = function(p) return lfs.symlinkattributes(p, "mode") ~= nil end,
-        list = function(dir)
-            local out = {}
-            pcall(function()
-                for name in lfs.dir(dir) do
-                    if name ~= "." and name ~= ".." then
-                        out[#out + 1] = name
-                    end
-                end
-            end)
-            return out
-        end,
-        mkdir = function(p) return lfs.mkdir(p) end,
-        write = function(path, data)
-            local f, err = io.open(path, "wb")
-            if not f then
-                return nil, err
-            end
-            local ok, werr = f:write(data)
-            if not ok then
-                f:close()
-                return nil, werr
-            end
-            f:flush()
-            if fsio.fsync then
-                pcall(fsio.fsync, f)
-            end
-            f:close()
-            return true
-        end,
-        rename = function(a, b) return os.rename(a, b) end,
-        remove = function(p) return os.remove(p) end,
-    }
+    return updateio.fs(lfs, { fsync = fsio.fsync, sync = updateio.sync_fn(require("ffi")) })
 end
 
---- The zip reader for update.lua, on KOReader's ffi/archiver (libarchive).
--- Files are read into memory and written by update.lua itself, so
--- libarchive never writes to disk (no owner, mode or time setting on the
--- device's storage).
-local function archiveReader(Archiver)
-    return {
-        open = function(path)
-            local r = Archiver.Reader:new()
-            if not r:open(path) then
-                return nil, r.err or "cannot open"
-            end
-            return {
-                entries = function()
-                    local out = {}
-                    for e in r:iterate() do
-                        out[#out + 1] = { path = e.path, mode = e.mode, size = tonumber(e.size) }
-                    end
-                    if r.err then
-                        return nil, r.err
-                    end
-                    return out
-                end,
-                read = function(p)
-                    local data = r:extractToMemory(p)
-                    if not data then
-                        return nil, r.err or "cannot extract"
-                    end
-                    return data
-                end,
-                close = function() r:close() end,
-            }
-        end,
-    }
-end
-
---- Update check ("check") or install ("install"), in the child.
+--- Update check ("check") or install ("install"), in the child. The logic
+-- is update.run_child; the adapters are in updateio.lua (both specced).
 local function childUpdate(snap)
     local socketutil, transport_fn = childTransport(snap)
     if snap.what == "check" then
         socketutil:set_timeout(10, 30)
-        return update.fetch_release({ transport = transport_fn, json = codec, current = VERSION })
+    else
+        socketutil:set_timeout(socketutil.FILE_BLOCK_TIMEOUT or 15, -1)
     end
-    socketutil:set_timeout(socketutil.FILE_BLOCK_TIMEOUT or 15, -1)
     local heartbeat = heartbeatWriter(snap.hb_path)
     heartbeat(true)
-    local ok_a, Archiver = pcall(require, "ffi/archiver")
-    if not ok_a then
-        return { status = "failed", kind = "unzip", error = "no ffi/archiver: " .. tostring(Archiver) }
-    end
-    local sha2 = require("ffi/sha2")
-    return update.install({
+    return update.run_child(snap, updateio.child_deps({
         transport = transport_fn,
-        new_hasher = function()
-            local feed = sha2.sha256()
-            return {
-                update = function(chunk) feed(chunk) end,
-                hex = function() return feed() end,
-            }
-        end,
-        open = function(path, mode) return io.open(path, mode) end,
-        remove = function(path) os.remove(path) end,
+        json = codec,
+        current = VERSION,
+        sha2 = require("ffi/sha2"),
+        require_archiver = function() return require("ffi/archiver") end,
+        lfs = lfs,
+        fsync = fsio.fsync,
+        ffi = require("ffi"),
         alive = parentWatch(),
         heartbeat = heartbeat,
-        fs = updateFs(),
-        archive = archiveReader(Archiver),
-        live = snap.live,
-        zip_path = snap.zip_path,
-        remove_zip = function(path) os.remove(path) end,
-    }, snap.release)
+    }))
 end
 
 ---------------------------------------------------------------- parent side
@@ -844,6 +758,20 @@ local function startUpdateJob(what, extra, on_done)
         name = "update_" .. what,
         task = function() return childUpdate(snap) end,
         on_done = on_done,
+        -- an install holds the device awake while not suspended (the swap
+        -- should not be cut by a sleep); never across a suspend
+        on_poll = install and function()
+            if Shared.suspended then
+                if Shared.awake and Shared.awake.held then
+                    releaseAwake()
+                end
+                return
+            end
+            if not (Shared.awake and Shared.awake.held) and not snap.hold_tried then
+                snap.hold_tried = true
+                keepAwake().hold()
+            end
+        end or nil,
         hb_path = snap.hb_path,
         idle_timeout = install and 120 or 60,
         hard_timeout = install and 900 or 90,
@@ -851,43 +779,69 @@ local function startUpdateJob(what, extra, on_done)
     })
 end
 
---- The live folder now holds `version`? (an install stopped after its swap)
-local function liveVersion()
-    local p = update.paths(Shared.plugin_path)
-    if not p then
-        return nil
+local function updateLockPath()
+    return settingsDir() .. "/tokindle_update.lock"
+end
+
+--- An install child (maybe from before a KOReader restart) is working.
+local function installRunning()
+    return update.lock_fresh(fsio.read(updateLockPath(), 64), os.time())
+end
+
+-- What the owner is told when an install did not finish (review M6).
+local function failedText(res)
+    local kind = res.kind or res.status
+    if kind == "digest" or kind == "zip" or kind == "verify" or kind == "size" then
+        return T(_("The update file did not pass its checks, so it was not installed. toKindle %1 keeps working."),
+            VERSION)
+    elseif kind == "tls" then
+        return _(outcome.MESSAGES.tls)
+    elseif kind == "unzip" then
+        return T(_("This KOReader cannot unpack the update. toKindle %1 keeps working. Install it from the release zip."),
+            VERSION)
     end
-    return update.meta_version(fsio.read(p.live .. "/_meta.lua", 64 * 1024))
+    return T(_("The update was not installed. toKindle %1 keeps working. Try again later."), VERSION)
 end
 
 local function onUpdateInstalled(res, rel)
+    releaseAwake()
     fsio.remove(updateZipPath())
+    -- the child has ended (or was stopped): its lock is no longer true
+    fsio.remove(updateLockPath())
     local menu = Shared.update_menu
     Shared.update_menu = nil
+    local st = getState()
     local version = res.status == "ok" and res.version or nil
     if not version then
         logger.warn("tokindle: update not installed:", res.kind or res.status, res.error)
-        -- a stopped child may have left the folders half swapped: put the
-        -- running version back, or keep the new one if it is complete
-        local ok, r = pcall(update.recover, updateFs(), Shared.plugin_path)
-        if not ok then
-            logger.warn("tokindle: update clean-up failed:", r)
+        if res.kind == "withdrawn" then
+            -- pulled or replaced on GitHub since the check: forget it
+            st.update_available = nil
+            save()
+            refreshMenu(menu)
+            notify(T(_("That update is no longer offered. toKindle %1 keeps working."), VERSION))
+            return
         end
-        local live = liveVersion()
-        if live and live == rel.version and live ~= VERSION then
-            version = live
-        elseif res.kind == "broken" and not (ok and r.restored) then
+        -- a stopped child may have left the folders half swapped: put the
+        -- running version back, or keep the new one if the swap went through
+        local ok, state = pcall(update.after_failure, updateFs(), Shared.plugin_path, rel.version, VERSION)
+        if not ok then
+            logger.warn("tokindle: update clean-up failed:", state)
+            state = "kept"
+        end
+        if state == "installed" then
+            version = rel.version
+        elseif state == "missing" then
             refreshMenu(menu)
             notify(_("The update failed and toKindle could not put itself back. Install it again from the release zip."))
             return
         else
             refreshMenu(menu)
-            notify(T(_("The update was not installed. toKindle %1 keeps working. Try again later."), VERSION))
+            notify(failedText(res))
             return
         end
     end
     Shared.update_installed = version
-    local st = getState()
     st.update_available = nil
     st.update_snooze = nil
     save()
@@ -917,13 +871,17 @@ function Shared.installUpdate()
     if busy() then
         return
     end
+    if installRunning() then
+        notify(_("An update is still being installed. Try again in a few minutes."), 3)
+        return
+    end
     local NetworkMgr = require("ui/network/manager")
     NetworkMgr:runWhenOnline(safe("update online", function()
         if busy() then
             return
         end
         local ok = startUpdateJob("install",
-            { release = rel, live = Shared.plugin_path, zip_path = updateZipPath() },
+            { release = rel, live = Shared.plugin_path, zip_path = updateZipPath(), lock_path = updateLockPath() },
             safe("update result", function(res) onUpdateInstalled(res, rel) end))
         if ok then
             notify(_("Downloading the update…"), 2)
@@ -939,6 +897,8 @@ local function offerUpdate(rel)
         text = T(_("toKindle %1 is available (you have %2). Update now?"), rel.version, VERSION),
         ok_text = _("Update"),
         cancel_text = _("Not now"),
+        -- a tap meant for the page must not answer the box (review I4)
+        flush_events_on_show = true,
         ok_callback = safe("update now", function()
             Shared.installUpdate()
         end),
@@ -972,7 +932,9 @@ local function onUpdateChecked(res, manual)
     refreshMenu(menu)
     local rel = update.available(st, VERSION)
     if rel then
-        if manual or update.should_offer(st, rel.version, now) then
+        -- an automatic check that ends while the device is going to sleep
+        -- records the release; the menu shows it, and the box waits
+        if manual or (not Shared.suspended and update.should_offer(st, rel.version, now)) then
             offerUpdate(rel)
         end
     elseif manual then
@@ -1025,11 +987,19 @@ local function recoverUpdate()
         return
     end
     Shared.update_recovered = true
+    -- an install child from before a KOReader restart may still be working
+    -- (review I3): leave its files alone while its lock is fresh
+    local lock = fsio.read(updateLockPath(), 64)
+    local r = update.startup_cleanup(updateFs(), Shared.plugin_path, lock, os.time())
+    if r.skipped then
+        logger.info("tokindle: an update is still being installed; no clean-up now")
+        return
+    end
+    fsio.remove(updateLockPath())
     fsio.remove(updateZipPath())
-    local r = update.recover(updateFs(), Shared.plugin_path)
     if r.restored or r.removed_new or r.removed_old then
         logger.info("tokindle: cleaned up after an earlier update:", r.restored and "restored" or "",
-            r.removed_new and "removed .new" or "", r.removed_old and "removed .old" or "")
+            r.removed_new and "removed the new copy" or "", r.removed_old and "removed the old copy" or "")
     end
 end
 

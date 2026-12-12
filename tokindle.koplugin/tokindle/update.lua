@@ -327,7 +327,7 @@ function M.meta_version(text)
     if type(text) ~= "string" then
         return nil
     end
-    return ("\n" .. text):match('\n%s*version%s*=%s*"([^"\n]+)"')
+    return ("\n" .. text):match('[\n{,]%s*version%s*=%s*"([^"\n]+)"')
 end
 
 local function ensure_dirs(fs, dest, rel)

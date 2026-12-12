@@ -135,7 +135,14 @@ local function install_stubs()
         }
     end
     preload["libs/libkoreader-lfs"] = function()
-        return {
+        -- under env.plugin_root (a real plugins folder in a temp dir) the
+        -- real disk answers, so the update glue runs on real folders
+        local real = H.shell_lfs()
+        local function on_disk(p)
+            local root = env.plugin_root
+            return root and type(p) == "string" and p:sub(1, #root) == root
+        end
+        local stub = {
             attributes = function(path, what)
                 if what == "mode" then
                     return env.dirs[path] and "directory" or (H.exists(path) and "file" or nil)
@@ -151,6 +158,12 @@ local function install_stubs()
             dir = function() return function() return nil end end,
             mkdir = function(p) env.dirs[p] = true return true end,
         }
+        return setmetatable({}, { __index = function(_, k)
+            return function(p, ...)
+                if on_disk(p) then return real[k](p, ...) end
+                return stub[k](p, ...)
+            end
+        end })
     end
     preload["logger"] = function()
         local l = {}
@@ -209,12 +222,18 @@ local function find_item(items, text)
     end
 end
 
-local function load_plugin()
+--- opts.plugin_root: a temp plugins folder (real disk) holding the live
+-- plugin folder; opts.before(env): runs before the plugin starts.
+local function load_plugin(opts)
+    opts = opts or {}
     reset_env()
+    env.plugin_root = opts.plugin_root
     install_stubs()
+    if opts.before then opts.before(env) end
     local Plugin = dofile("tokindle.koplugin/main.lua")
     local registered
-    local p = Plugin:new{ path = "tokindle.koplugin", ui = { menu = { registerToMainMenu = function(_, x) registered = x end } } }
+    local path = opts.plugin_root and (opts.plugin_root .. "/tokindle.koplugin") or "tokindle.koplugin"
+    local p = Plugin:new{ path = path, ui = { menu = { registerToMainMenu = function(_, x) registered = x end } } }
     T.eq(registered, p)
     local menu = {}
     p:addToMainMenu(menu)
@@ -1011,16 +1030,139 @@ T.describe("main.lua updates (stubbed KOReader)", function()
         T.eq(#env.child_fns, before, "no new check before the restart")
     end)
 
-    T.it("a failed install shows one message, and the update can be tried again", function()
-        local _, menu = load_plugin()
+    --- A real plugins folder in a temp dir; returns its path.
+    local function plugins_dir(trees)
+        local root = H.tmpdir() .. "/plugins"
+        assert(H.sh("mkdir -p " .. H.q(root)))
+        for name, version in pairs(trees) do
+            local dir = root .. "/" .. name
+            assert(H.sh("mkdir -p " .. H.q(dir)))
+            H.write(dir .. "/main.lua", "-- " .. version)
+            H.write(dir .. "/_meta.lua", 'return { version = "' .. version .. '" }')
+        end
+        return root
+    end
+    local LIVE, NEW, OLD = "tokindle.koplugin", "tokindle.koplugin.update-new", "tokindle.koplugin.update-old"
+    local function exists(p) return H.sh("test -e " .. H.q(p)) end
+    --- Pairs, gets an offer, taps Update: the install child is the last one.
+    local function start_install(opts)
+        local p, menu = load_plugin(opts)
         local items = pair(menu)
         auto_check(items, { status = "ok", release = release() })
         last().ok_callback()
+        return p, menu
+    end
+
+    T.it("a failed install shows one message, and the update can be tried again", function()
+        local root = plugins_dir({ [LIVE] = "0.1.1" })
+        local _, menu = start_install({ plugin_root = root })
         local shown = #env.shown
         finish_child(#env.child_fns, { status = "failed", kind = "digest", error = "file check failed" })
         T.eq(#env.shown, shown + 1, "one message")
-        T.eq(last().text, "The update was not installed. toKindle 0.1.1 keeps working. Try again later.")
+        T.eq(last().text, "The update file did not pass its checks, so it was not installed. toKindle 0.1.1 keeps working.")
         T.eq(env.restart, nil)
         T.ok(find_item(menu.tokindle.sub_item_table_func(), "Update to 0.2.0"))
+    end)
+
+    T.it("the install child gets the live folder, the zip and lock paths, and holds the device awake", function()
+        local root = plugins_dir({ [LIVE] = "0.1.1" })
+        start_install({ plugin_root = root })
+        local poll = take(1)
+        T.ok(poll, "the install is polled")
+        poll.f()
+        T.eq(env.prevent, 1, "held while installing")
+        finish_child(#env.child_fns, { status = "ok", version = "0.2.0" })
+        T.eq(env.prevent, 0, "released at the end")
+    end)
+
+    T.it("child killed between the renames: the old version is put back, and the message says so", function()
+        local root = plugins_dir({ [LIVE] = "0.1.1" })
+        start_install({ plugin_root = root })
+        -- what the child left when it was killed
+        assert(H.sh("mv " .. H.q(root .. "/" .. LIVE) .. " " .. H.q(root .. "/" .. OLD)))
+        assert(H.sh("mkdir " .. H.q(root .. "/" .. NEW)))
+        H.write(root .. "/" .. NEW .. "/_meta.lua", 'return { version = "0.2.0" }')
+        H.write(env.settings_dir .. "/tokindle_update.lock", tostring(os.time()))
+        finish_child(#env.child_fns, { status = "transient", error = "timed out" })
+        T.eq(H.read(root .. "/" .. LIVE .. "/main.lua"), "-- 0.1.1")
+        T.no(exists(root .. "/" .. OLD))
+        T.no(exists(root .. "/" .. NEW))
+        T.no(H.exists(env.settings_dir .. "/tokindle_update.lock"), "lock removed")
+        T.eq(last().text, "The update was not installed. toKindle 0.1.1 keeps working. Try again later.")
+        T.eq(env.restart, nil)
+    end)
+
+    T.it("child killed after the swap: the update counts as installed", function()
+        local root = plugins_dir({ [LIVE] = "0.2.0", [OLD] = "0.1.1" })
+        start_install({ plugin_root = root })
+        finish_child(#env.child_fns, { status = "transient", error = "timed out" })
+        T.eq(env.restart, "toKindle 0.2.0 is installed. Restart KOReader now?")
+        T.no(exists(root .. "/" .. OLD))
+    end)
+
+    T.it("no plugin folder left: says to install by hand (review M6)", function()
+        local root = plugins_dir({ [LIVE] = "0.1.1" })
+        start_install({ plugin_root = root })
+        assert(H.sh("rm -rf " .. H.q(root .. "/" .. LIVE)))
+        finish_child(#env.child_fns, { status = "failed", kind = "broken", error = "x" })
+        T.eq(last().text,
+            "The update failed and toKindle could not put itself back. Install it again from the release zip.")
+    end)
+
+    T.it("a release withdrawn since the check is forgotten (review I2)", function()
+        local root = plugins_dir({ [LIVE] = "0.1.1" })
+        local _, menu = start_install({ plugin_root = root })
+        finish_child(#env.child_fns, { status = "failed", kind = "withdrawn", error = "no longer the latest release" })
+        T.eq(last().text, "That update is no longer offered. toKindle 0.1.1 keeps working.")
+        T.no(find_item(menu.tokindle.sub_item_table_func(), "Update to"))
+    end)
+
+    T.it("an automatic check that ends during a suspend shows no box (review I4)", function()
+        local p, menu = load_plugin()
+        local items = pair(menu)
+        local check = good_pull(items)
+        check.f()
+        local n = #env.child_fns
+        p:onSuspend()
+        local shown = #env.shown
+        finish_child(n, { status = "ok", release = release() })
+        T.eq(#env.shown, shown, "no box over the sleep screen")
+        T.ok(find_item(menu.tokindle.sub_item_table_func(), "Update to 0.2.0"), "the menu offers it")
+    end)
+
+    T.it("the offer box drops taps made before it showed (review I4)", function()
+        local _, menu = load_plugin()
+        auto_check(pair(menu), { status = "ok", release = release() })
+        T.eq(last().flush_events_on_show, true)
+    end)
+
+    T.it("start-up clean-up waits for a running install, and cleans a stale one (review I3)", function()
+        local root = plugins_dir({ [LIVE] = "0.1.1", [NEW] = "0.2.0" })
+        load_plugin({ plugin_root = root, before = function(e)
+            H.write(e.settings_dir .. "/tokindle_update.lock", tostring(os.time() - 60))
+        end })
+        T.ok(exists(root .. "/" .. NEW), "a fresh lock: left alone")
+        T.ok(H.exists(env.settings_dir .. "/tokindle_update.lock"))
+        load_plugin({ plugin_root = root, before = function(e)
+            H.write(e.settings_dir .. "/tokindle_update.lock", tostring(os.time() - 3600))
+        end })
+        T.no(exists(root .. "/" .. NEW), "a stale lock: cleaned up")
+        T.no(H.exists(env.settings_dir .. "/tokindle_update.lock"))
+        -- a user's own backup folder is never touched (review M5)
+        local root2 = plugins_dir({ [LIVE] = "0.1.1", ["tokindle.koplugin.old"] = "0.0.9" })
+        load_plugin({ plugin_root = root2 })
+        T.ok(exists(root2 .. "/tokindle.koplugin.old/main.lua"))
+    end)
+
+    T.it("Update waits while another install still holds the lock", function()
+        local root = plugins_dir({ [LIVE] = "0.1.1" })
+        local _, menu = load_plugin({ plugin_root = root })
+        local items = pair(menu)
+        auto_check(items, { status = "ok", release = release() })
+        H.write(env.settings_dir .. "/tokindle_update.lock", tostring(os.time()))
+        local before = #env.child_fns
+        last().ok_callback()
+        T.eq(#env.child_fns, before)
+        T.eq(last().text, "An update is still being installed. Try again in a few minutes.")
     end)
 end)
