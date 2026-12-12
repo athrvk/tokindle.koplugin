@@ -326,6 +326,35 @@ local function with_clock(offset, fn)
 end
 
 T.describe("main.lua (stubbed KOReader)", function()
+    T.it("the menu entry sits right below Calibre, once, in both views", function()
+        local names = { "ui/elements/filemanager_menu_order", "ui/elements/reader_menu_order" }
+        for _, n in ipairs(names) do
+            package.loaded[n] = { tools = { "read_timer", "calibre", "exporter", "more_tools" } }
+        end
+        local mine = {}
+        package.loaded["ui/menusorter"] = { readMSSettings = function(_, view) return mine[view] or {} end }
+        local p, menu = load_plugin()
+        p:addToMainMenu(menu)
+        for _, n in ipairs(names) do
+            T.eq(table.concat(package.loaded[n].tools, " "), "read_timer calibre tokindle exporter more_tools", n)
+        end
+        -- a place the user (or KOReader) gave it already is kept
+        package.loaded[names[1]] = { tools = { "calibre", "more_tools" }, more_tools = { "tokindle" } }
+        -- no Calibre in the list, or another shape: the sorting_hint decides
+        package.loaded[names[2]] = { tools = { "read_timer" } }
+        p:addToMainMenu(menu)
+        T.eq(table.concat(package.loaded[names[1]].tools, " "), "calibre more_tools")
+        T.eq(table.concat(package.loaded[names[2]].tools, " "), "read_timer")
+        mine.reader = { more_tools = { "tokindle" } }
+        package.loaded[names[2]] = { tools = { "calibre" } }
+        p:addToMainMenu(menu)
+        T.eq(table.concat(package.loaded[names[2]].tools, " "), "calibre", "the user's own order file")
+        package.loaded[names[1]], package.loaded[names[2]] = true, {}
+        p:addToMainMenu(menu)
+        T.eq(menu.tokindle.sorting_hint, "tools")
+        for _, n in ipairs({ names[1], names[2], "ui/menusorter" }) do package.loaded[n] = nil end
+    end)
+
     T.it("registers Tools > toKindle with the five entries", function()
         local _, menu = load_plugin()
         T.eq(menu.tokindle.sorting_hint, "tools")

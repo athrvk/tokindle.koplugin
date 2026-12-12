@@ -1771,7 +1771,35 @@ function Plugin:init()
     safe("update clean-up", recoverUpdate)()
 end
 
+local function listed(order)
+    for _, ids in pairs(type(order) == "table" and order or {}) do
+        for _, id in ipairs(type(ids) == "table" and ids or {}) do
+            if id == "tokindle" then return true end
+        end
+    end
+    return false
+end
+
+--- Puts the entry right below Calibre in the Tools menu. KOReader shows an
+-- entry it does not list after everything else, below More tools; sorting_hint
+-- still does that if Calibre is not in the list. A place the user gave it in
+-- their own <view>_menu_order.lua is kept.
+local function placeBelowCalibre(view)
+    local order = require("ui/elements/" .. view .. "_menu_order")
+    if listed(order) or listed(require("ui/menusorter"):readMSSettings(view)) then
+        return
+    end
+    for i, id in ipairs(order.tools) do
+        if id == "calibre" then
+            table.insert(order.tools, i + 1, "tokindle")
+            return
+        end
+    end
+end
+
 function Plugin:addToMainMenu(menu_items)
+    safe("menu place", placeBelowCalibre)("filemanager")
+    safe("menu place", placeBelowCalibre)("reader")
     menu_items.tokindle = {
         text = _("toKindle"),
         sorting_hint = "tools",
