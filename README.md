@@ -85,6 +85,8 @@ Once a day at most, right after a successful check for books, the plugin
 asks GitHub whether a newer release exists. If one does, it asks "Update
 now?". Tap **Update** to download, check and install it, then restart
 KOReader; tap **Not now** and it asks again about that version after 7 days.
+If a book is open, you only see a small notification for a few seconds; the
+question waits until you close the book.
 While an update is waiting, the menu also shows **Update to X.Y.Z**. Nothing
 installs without your tap, and if anything goes wrong the current version
 keeps working. You can check by hand in **Settings > Check for updates**, or

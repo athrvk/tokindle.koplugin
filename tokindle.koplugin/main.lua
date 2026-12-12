@@ -55,7 +55,7 @@ local pull = require("tokindle/pull")
 local tls = require("tokindle/tls")
 local transport = require("tokindle/transport")
 
-local VERSION = "0.1.1"
+local VERSION = "0.1.2"
 
 -- JSON codec backed by KOReader's rapidjson binding.
 local codec = {
@@ -103,6 +103,7 @@ local Shared = {
     pull_menu = nil,   -- touch menu that started Check now, refreshed when it ends
     meta_seen = nil,   -- mtime of the Calibre metadata file after the last pass
     resume_tries = 0,  -- wake checks that found Wi-Fi still down
+    offer_pending = nil, -- an update was only announced, because a book was open
 }
 
 local function settingsDir()
@@ -130,6 +131,18 @@ end
 
 local function notify(text, timeout)
     UIManager:show(InfoMessage:new{ text = text, timeout = timeout })
+end
+
+--- True while a book is open (the current view is ReaderUI).
+local function reading()
+    return Shared.ui ~= nil and Shared.ui.document ~= nil
+end
+
+--- KOReader's one-line notification at the top of the screen. It closes by
+-- itself and lets the tap that closes it through to the page.
+local function notifyQuietly(text)
+    local Notification = require("ui/widget/notification")
+    UIManager:show(Notification:new{ text = text, timeout = 5 })
 end
 
 local function caFile()
@@ -576,7 +589,12 @@ local function onPullDone(res, manual)
     if actions.new_books > 0 then
         local folder = resolveFolder(false)
         pcall(refreshFileBrowser, folder)
-        notify(T(N_("1 new book", "%1 new books", actions.new_books), actions.new_books), 4)
+        local text = T(N_("1 new book", "%1 new books", actions.new_books), actions.new_books)
+        if reading() then
+            notifyQuietly(text)
+        else
+            notify(text, 4)
+        end
     end
 
     if actions.unpaired then
@@ -893,6 +911,7 @@ function Shared.installUpdate()
 end
 
 local function offerUpdate(rel)
+    Shared.offer_pending = nil
     local ConfirmBox = require("ui/widget/confirmbox")
     UIManager:show(ConfirmBox:new{
         text = T(_("toKindle %1 is available (you have %2). Update now?"), rel.version, VERSION),
@@ -910,6 +929,19 @@ local function offerUpdate(rel)
         end),
     })
 end
+
+--- The box that a notification stood in for while a book was open. Runs
+-- shortly after the file browser is back.
+Shared.offerAfterBook = safe("offer after book", function()
+    -- another book, or sleep, came first: the next return here asks
+    if not Shared.offer_pending or reading() or Shared.suspended then return end
+    Shared.offer_pending = nil
+    local st = getState()
+    local rel = update.available(st, VERSION)
+    if rel and not Shared.update_installed and update.should_offer(st, rel.version, os.time()) then
+        offerUpdate(rel)
+    end
+end)
 
 local function onUpdateChecked(res, manual)
     local menu = Shared.update_menu
@@ -935,8 +967,16 @@ local function onUpdateChecked(res, manual)
     if rel then
         -- an automatic check that ends while the device is going to sleep
         -- records the release; the menu shows it, and the box waits
-        if manual or (not Shared.suspended and update.should_offer(st, rel.version, now)) then
+        if manual then
             offerUpdate(rel)
+        elseif not Shared.suspended and update.should_offer(st, rel.version, now) then
+            if reading() then
+                -- no box over the page: say it, and ask once the book is closed
+                Shared.offer_pending = true
+                notifyQuietly(T(_("toKindle %1 is available"), rel.version))
+            else
+                offerUpdate(rel)
+            end
         end
     elseif manual then
         notify(T(_("toKindle is up to date (version %1)."), VERSION), 3)
@@ -1614,6 +1654,11 @@ function Plugin:init()
         Shared.reschedule(true)
         UIManager:unschedule(Shared.recoverJournal)
         UIManager:scheduleIn(3, Shared.recoverJournal)
+        UIManager:unschedule(Shared.offerAfterBook)
+        if Shared.offer_pending and not reading() then
+            -- let the file browser draw first
+            UIManager:scheduleIn(2, Shared.offerAfterBook)
+        end
     end)
     if not ok then
         logger.warn("tokindle: init failed:", err)
