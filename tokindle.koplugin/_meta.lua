@@ -2,6 +2,6 @@
 local _ = require("gettext")
 return {
     fullname = _("toKindle Inbox"),
-    version = "0.1.3",
+    version = "0.1.4",
     description = _([[Receive books from Calibre on this e-reader over the internet, no cable or shared Wi-Fi. Pair once at tokindle.in; new books then arrive in the background. Not affiliated with Amazon or the KOReader project.]]),
 }
