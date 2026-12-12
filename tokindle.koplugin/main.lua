@@ -1190,7 +1190,7 @@ function Shared.rotateToken()
     end))
 end
 
---- Stops a check or a token rotation, before the pairing is given up.
+--- Stops a check or a token rotation (before sleep, Unpair or Pair again).
 local function stopTokenJobs()
     if bg.name() == "pull" or bg.name() == "rotate" then
         bg.cancel("aborted")
