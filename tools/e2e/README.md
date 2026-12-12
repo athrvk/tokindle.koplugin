@@ -27,6 +27,7 @@ its settings in WSL `~/.config/koreader`.
 | `launch.sh` | Opens the emulator window (618x824) for the manual GUI test. |
 | `emu.sh <mode> <work> [folder] [stop_after]` | Runs `emu_drive.lua` in the emulator's own luajit (real LuaSec, rapidjson, ffi/sha2). |
 | `emu_drive.lua` | Headless: `pair <work>` pairs and writes `<work>/emu_token`; `pull <work> <folder> [stop_after_bytes]` runs one real pull with the plugin's api, transport, tls, pull and download modules. `stop_after_bytes` stops mid-download to test `.part` resume. Server address: env `TOKINDLE_E2E_BASE`. |
+| `emu_update.sh <work>` | Runs `emu_update.lua` in the emulator's luajit: a real self-update from this repo's latest GitHub release, pretending the running version is 0.0.9, into `<work>/plugins` (never a real install). Checks a wrong digest is refused, then the full install through GitHub's redirect. Needs only the emulator and internet. |
 
 Typical headless run (WSL, from this repo's root):
 
