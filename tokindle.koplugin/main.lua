@@ -57,7 +57,7 @@ local pull = require("tokindle/pull")
 local tls = require("tokindle/tls")
 local transport = require("tokindle/transport")
 
-local VERSION = "0.1.5"
+local VERSION = "0.1.6"
 
 -- JSON codec backed by KOReader's rapidjson binding.
 local codec = {
@@ -1373,7 +1373,8 @@ end
 
 --- Unpair: POST /v1/token/revoke with the old token, in the background.
 -- `tokens` (rotate.tokens): the second is tried if the server does not know
--- the first.
+-- the first, or cancelled it earlier (a token_next left over from an older
+-- pairing): the device is retired only by the token of this pairing.
 -- Best effort: only when Wi-Fi is already up (never turns it on), a few
 -- tries while another job finishes, and nothing is shown to the user.
 -- `after(res)`, if given, runs once at the end whatever happened: res is
@@ -1389,7 +1390,7 @@ function Shared.revokeToken(tokens, base, tries, after)
         return
     end
     local ok = startCall("revoke", { token = tokens[1], base = base }, safe("revoke result", function(res)
-        if res.error == "invalid_token" and tokens[2] then
+        if tokens[2] and (res.already or res.error == "invalid_token") then
             Shared.revokeToken({ tokens[2] }, base, 0, after)
             return
         end

@@ -397,12 +397,13 @@ end
 
 --- POST /v1/token/revoke: retires this device's own token (best effort, on
 -- Unpair). The server answers 204; a repeat call gets 401 token_revoked,
--- which also means done. Anything else (401 invalid_token included) is
--- returned for the log.
+-- which also means done; `already` then says that this token was cancelled
+-- before, so it may not be the one in use. Anything else (401 invalid_token
+-- included) is returned for the log.
 function Client:revoke()
     local r = self:call("POST", "/v1/token/revoke")
     if r.kind == "empty" or r.kind == "revoked" then
-        return { kind = "ok" }
+        return { kind = "ok", already = r.kind == "revoked" or nil }
     end
     return r
 end
