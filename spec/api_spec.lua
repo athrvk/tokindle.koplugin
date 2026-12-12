@@ -307,6 +307,44 @@ T.describe("client", function()
         T.eq(client({ ["POST /v1/token/revoke"] = { code = 200, body = { ok = true } } }):revoke().kind, "ok")
         T.eq(client({ ["POST /v1/token/revoke"] = { code = 404, body = { error = "not_found" } } }):revoke().kind, "not_found")
     end)
+    T.it("the rotation hint is read from a 200 and a 204 list, and only as \"1\"", function()
+        local function hint(code, body, value)
+            return client({ ["GET /v1/inbox"] = { code = code, body = body,
+                headers = { ["x-tokindle-rotate"] = value } } }):list().rotate
+        end
+        T.eq(hint(200, { items = json.array({}) }, "1"), true)
+        T.eq(hint(204, nil, "1"), true)
+        T.no(hint(200, { items = json.array({}) }, nil))
+        T.no(hint(204, nil, "0"))
+        T.no(hint(200, "<html>", "1"), "not the server's answer")
+        T.no(hint(503, { error = "busy" }, "1"))
+    end)
+    T.it("rotate: the new token, or not due, or the kind of failure", function()
+        local log = {}
+        local r = client({ ["POST /v1/token/rotate"] = { code = 200,
+            body = { rotated = true, token = "tkd_New-1" } } }, log):rotate()
+        T.eq(r.kind, "ok")
+        T.eq(r.token, "tkd_New-1")
+        T.eq(log[1].req.headers.authorization, "Bearer tok")
+        T.eq(log[1].req.body, "")
+        local function answer(code, body)
+            return client({ ["POST /v1/token/rotate"] = { code = code, body = body } }):rotate()
+        end
+        r = answer(200, { rotated = false })
+        T.eq(r.kind, "ok")
+        T.eq(r.token, nil)
+        for _, bad in ipairs({ "", "a b", "a\r\nb: c", 5, string.rep("x", 600) }) do
+            r = answer(200, { rotated = true, token = bad })
+            T.eq(r.kind, "transient")
+            T.eq(r.token, nil)
+        end
+        T.eq(answer(404, nil).kind, "not_found")
+        T.eq(answer(409, { error = "stale_token" }).kind, "client_error")
+        T.eq(answer(401, { error = "invalid_token" }).kind, "unauthorized")
+        r = answer(503, { rotated = true, token = "tkd_x" })
+        T.eq(r.kind, "transient")
+        T.eq(r.data, nil, "nothing but the kind of a failure is passed on")
+    end)
     T.it("ack sends an empty POST body", function()
         local log = {}
         client({ ["POST /v1/inbox/a1/ack"] = { code = 204 } }, log):ack("a1")

@@ -143,8 +143,13 @@ function M.apply(st, res, now, rand)
         end
         return actions
     end
+    if status == "next_refused" then
+        -- the old token still works (rotate.lua); the caller checks again
+        return actions
+    end
     if status == "revoked" then
         st.token = nil
+        st.token_next = nil
         st.api_base_candidate = nil
         st.last_error = "This device was unpaired"
         st.last_error_kind = "revoked"

@@ -13,6 +13,7 @@ M.FILE = "tokindle.lua"
 -- Every key the file holds. Keys missing from DEFAULTS default to nil.
 M.KEY_LIST = {
     "token",
+    "token_next", "rotate_asked", -- rotate.lua
     "api_base", "api_base_prev", "api_base_fail", "api_base_candidate",
     "folder",               -- nil: automatic (see main.lua resolveFolder)
     "auto_check",
@@ -66,6 +67,10 @@ function M.load(store)
     if type(st.token) ~= "string" or st.token == "" then
         st.token = nil
     end
+    if type(st.token_next) ~= "string" or st.token_next == "" or not st.token then
+        st.token_next = nil
+    end
+    st.rotate_asked = tonumber(st.rotate_asked)
     if type(st.auto_check) ~= "boolean" then
         st.auto_check = true
     end
@@ -115,10 +120,19 @@ function M.save(store, st)
     store:flush()
 end
 
+--- Whether the file really holds `value` under `key`. flush() reports no write
+-- error, so the file is read again: open() must return a fresh reader of it
+-- (LuaSettings:open, which falls back to the .old file as a restart would).
+function M.on_disk(open, key, value)
+    local ok, stored = pcall(function() return open():readSetting(key) end)
+    return ok and stored == value
+end
+
 --- Forgets the pairing (keeps the folder and check preferences, and the
 -- records of delivered books). The server address goes back to the default.
 function M.unpair(st)
     st.token = nil
+    st.token_next = nil
     st.api_base = nil
     st.api_base_prev = nil
     st.api_base_fail = 0

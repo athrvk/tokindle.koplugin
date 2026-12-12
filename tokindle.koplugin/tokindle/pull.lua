@@ -24,7 +24,9 @@ Result:
               | client_error | aborted
   error       text for the status line
   retry_after seconds (optional)
-  list_kind   kind of the list call (for the address rules)
+  list_kind   kind of the list call (for the address rules and rotate.lua)
+  token_refused  true when the list call got 401 invalid_token
+  rotate      true when the server says that the token is due for a new one
   adopt       tested candidate to switch to (optional)
   candidate_failed  true when the candidate did not answer
   announced   address the server announced (optional)
@@ -123,7 +125,8 @@ local function handle(ctx, api, res, item, n)
 end
 
 function M.run(ctx)
-    local res = { status = "ok", delivered = {}, errors = {}, reacked = 0, waiting = 0, held = 0, lists = 0 }
+    local res = { status = "ok", delivered = {}, errors = {}, reacked = 0, waiting = 0, held = 0, lists = 0,
+        token_refused = false, rotate = false }
 
     if ctx.online and not ctx.online() then
         res.status = "offline"
@@ -167,7 +170,9 @@ function M.run(ctx)
         end
         if page == 1 then
             res.list_kind = list.kind
+            res.token_refused = list.kind == "unauthorized" and list.error == "invalid_token"
         end
+        res.rotate = res.rotate or list.rotate == true
         -- the server did not know the cursor (400 bad_cursor): list from the
         -- top once; items already tried in this check are stepped over
         if list.kind == "client_error" and list.error == "bad_cursor" and after and page < max_pages then

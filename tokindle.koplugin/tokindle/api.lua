@@ -140,7 +140,10 @@ function M.classify(code, headers, body, json)
     else
         res.kind = "client_error"
     end
-    if res.kind ~= "ok" and res.kind ~= "empty" and not res.error then
+    if res.kind == "ok" or res.kind == "empty" then
+        -- the server says that this token is due for a new one (rotate.lua)
+        res.rotate = header(headers, "x-tokindle-rotate") == "1"
+    elseif not res.error then
         res.error = "http_" .. tostring(code)
     end
     return res
@@ -327,7 +330,8 @@ function Client:pair_poll(device_code)
     return r
 end
 
---- GET /v1/inbox. On "ok": items (normalised), invalid (count), more, api_base.
+--- GET /v1/inbox. On "ok": items (normalised), invalid (count), more,
+-- api_base, rotate.
 -- `after` (an item id) asks for the items after that one, so a check can
 -- page past items it cannot take (load review I5).
 function Client:list(after)
@@ -376,6 +380,7 @@ function Client:list(after)
         -- true/false from the server; nil when the server does not send it
         more = more,
         api_base = is_str(base) and base or nil,
+        rotate = r.rotate,
     }
 end
 
@@ -400,6 +405,26 @@ function Client:revoke()
         return { kind = "ok" }
     end
     return r
+end
+
+--- POST /v1/token/rotate: asks for the token that replaces this one. "ok"
+-- carries `token`, or no token when the server says it is not due yet
+-- ({rotated = false}). Only the kind of a failure is passed on (a 404 from a
+-- server without the route included).
+function Client:rotate()
+    local r = self:call("POST", "/v1/token/rotate")
+    if r.kind ~= "ok" then
+        return { kind = r.kind }
+    end
+    if r.data.rotated ~= true then
+        return { kind = "ok" }
+    end
+    local token = r.data.token
+    -- it goes into a header line: printable characters only, no spaces
+    if not is_str(token) or #token > 512 or not token:match("^[%w%p]+$") then
+        return { kind = "transient" }
+    end
+    return { kind = "ok", token = token }
 end
 
 --- GET /v1/inbox/:id/file, raw. `sink_for(code, headers)` must return the

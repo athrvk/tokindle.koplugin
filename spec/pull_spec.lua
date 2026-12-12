@@ -61,6 +61,24 @@ T.describe("pull.run", function()
         T.eq(#r.delivered, 0)
     end)
 
+    T.it("reports the rotation hint and a refused token as booleans", function()
+        local function run(list, extra)
+            return pull.run(ctx(fake_api(list), fake_download({}), extra))
+        end
+        T.eq(run({ kind = "empty", rotate = true }).rotate, true)
+        T.eq(run({ kind = "empty" }).rotate, false)
+        T.eq(run({ kind = "empty" }).token_refused, false)
+        T.eq(run({ kind = "unauthorized", error = "invalid_token", message = "m" }).token_refused, true)
+        T.eq(run({ kind = "unauthorized", error = "other" }).token_refused, false)
+        -- a candidate address that does not know the token says nothing about
+        -- it: the current address answers
+        local r = run({ kind = "empty" }, { candidate = "https://new.tokindle.in", make_api = function()
+            return fake_api({ kind = "unauthorized", error = "invalid_token" })
+        end })
+        T.eq(r.token_refused, false)
+        T.eq(r.list_kind, "empty")
+    end)
+
     T.it("downloads then acks each item, one at a time, oldest first", function()
         local api = fake_api({ kind = "ok", items = { item("1"), item("2") }, count = 2 })
         local dl = fake_download({})

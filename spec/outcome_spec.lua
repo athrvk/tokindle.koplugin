@@ -48,6 +48,24 @@ T.describe("outcome.apply", function()
         T.eq(st.sched.failures, 0)
     end)
 
+    T.it("revoked clears both token slots", function()
+        local st = state()
+        st.token_next = "next"
+        outcome.apply(st, { status = "revoked", list_kind = "revoked" }, 1, mid)
+        T.eq(st.token, nil)
+        T.eq(st.token_next, nil)
+    end)
+
+    T.it("a refused new token is not an error: no count, no message, no back-off", function()
+        local st = state()
+        st.auth_fail = 2
+        local a = outcome.apply(st, { status = "next_refused", list_kind = "unauthorized" }, 1000, mid)
+        T.eq(st.auth_fail, 2)
+        T.eq(st.last_error, nil)
+        T.eq(st.sched.failures, 0)
+        T.eq(a.message, nil)
+    end)
+
     T.it("transient errors keep the token and back off", function()
         local st = state()
         local a = outcome.apply(st, { status = "transient", list_kind = "transient", error = "http_502" }, 1000, mid)
