@@ -241,7 +241,8 @@ Run these first in the KOReader emulator against a test server, then on devices.
    entries: status, Check now, Pair this device, Settings.
 2. Pair: code and address shown; QR code opens; approve on the web; "This
    device is paired".
-3. Send one EPUB from Calibre; Check now: "1 new book", the file is in the
+3. Send one EPUB from Calibre; Check now: a line from a famous book in
+   which a book arrives, then the title; the file is in the
    delivery folder as `Author - Title.epub`, Status shows the check.
 4. Pull on resume: send a book, put the device to sleep, wake it: the book
    arrives within about 10 s plus download time.

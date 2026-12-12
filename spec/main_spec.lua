@@ -260,6 +260,20 @@ local function open_view(p, document)
         menu = { registerToMainMenu = function() end } } }
 end
 
+--- The widget that says books arrived: it opens with a line of quotes.lua.
+local function announced()
+    local quotes = require("tokindle/quotes")
+    for _, w in ipairs(env.shown) do
+        for _, list in ipairs({ quotes.ONE, quotes.MANY }) do
+            for _, q in ipairs(list) do
+                if type(w.text) == "string" and w.text:find("“" .. q[1] .. "”", 1, true) == 1 then
+                    return w
+                end
+            end
+        end
+    end
+end
+
 local function settings_of(items)
     return find_item(items, "Settings").sub_item_table_func()
 end
@@ -367,7 +381,7 @@ T.describe("main.lua (stubbed KOReader)", function()
             errors = { { id = "bad", sha256 = string.rep("c", 64), kind = "hash_mismatch", error = "x" } },
             delivered = { { id = "i1", path = book, uuid = "u1", title = "B", authors = { "A" }, size = 1, acked = true } },
             meta_mtime = 5 })
-        T.ok(texts():find("1 new book", 1, true))
+        T.ok(announced(), "a line from a book")
         T.no(H.exists(env.home .. "/.metadata.calibre"), "written by the child only")
         T.no(H.exists(env.home .. "/metadata.calibre"))
         find_item(items, "Inbox:").callback()
@@ -588,8 +602,24 @@ T.describe("main.lua (stubbed KOReader)", function()
         H.write(env.settings_dir .. "/tokindle_journal.json",
             '[{"id":"j1","path":"' .. env.home .. '/X.epub","uuid":"u","title":"X","authors":["A"],"size":1,"acked":true}]')
         finish_child(3, { status = "aborted", error = "stopped" })
-        T.ok(texts():find("1 new book", 1, true))
+        T.ok(announced(), "a line from a book")
         T.no(H.exists(env.settings_dir .. "/tokindle_journal.json"), "journal cleared")
+    end)
+
+    T.it("new books at home: the line, its source, then up to three titles", function()
+        local _, menu = load_plugin()
+        local items = pair(menu)
+        find_item(items, "Check now").callback()
+        local delivered = {}
+        for i = 1, 5 do
+            delivered[i] = { id = "i" .. i, path = env.home .. "/" .. i .. ".epub", uuid = "u" .. i,
+                title = i ~= 2 and ("Book " .. i) or nil, authors = { "A" }, size = 1, acked = true }
+        end
+        finish_child(#env.child_fns, { status = "ok", list_kind = "ok", waiting = 0, reacked = 0, errors = {},
+            delivered = delivered })
+        local box = announced()
+        T.ok(box and not box.is_notification)
+        T.ok(box.text:find("”\nfrom [^\n]+\n\nNew: Book 1, 2.epub, Book 3, and 2 more$"), box.text)
     end)
 
     T.it("a new book while reading is a small notification, not a box", function()
@@ -601,9 +631,9 @@ T.describe("main.lua (stubbed KOReader)", function()
         H.write(book, "x")
         finish_child(#env.child_fns, { status = "ok", list_kind = "ok", waiting = 0, reacked = 0, errors = {},
             delivered = { { id = "i1", path = book, uuid = "u1", title = "B", authors = { "A" }, size = 1, acked = true } } })
-        local toast
-        for _, w in ipairs(env.shown) do if w.text == "1 new book" then toast = w end end
+        local toast = announced()
         T.ok(toast and toast.is_notification)
+        T.no(toast.text:find("\n", 1, true), "one row over the page")
     end)
 
     T.it("pairs, then pulls a book and shows the toast", function()
@@ -632,7 +662,7 @@ T.describe("main.lua (stubbed KOReader)", function()
         H.write(book, "x")
         finish_child(3, { status = "ok", list_kind = "ok", waiting = 0, reacked = 0, errors = {},
             delivered = { { id = "i1", path = book, uuid = "u1", title = "B", authors = { "A" }, size = 1, acked = true } } })
-        T.ok(texts():find("1 new book", 1, true))
+        T.ok(announced(), "a line from a book")
         -- a timer is armed now that the device is paired
         local timer = false
         for _, s in ipairs(env.scheduled) do if s.s >= 60 then timer = true end end

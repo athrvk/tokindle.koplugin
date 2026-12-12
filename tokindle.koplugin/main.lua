@@ -41,6 +41,7 @@ local fsio = require("tokindle/fsio")
 local itemfail = require("tokindle/itemfail")
 local journal = require("tokindle/journal")
 local outcome = require("tokindle/outcome")
+local quotes = require("tokindle/quotes")
 local schedule = require("tokindle/schedule")
 local settings = require("tokindle/settings")
 local update = require("tokindle/update")
@@ -103,6 +104,7 @@ local Shared = {
     pull_menu = nil,   -- touch menu that started Check now, refreshed when it ends
     meta_seen = nil,   -- mtime of the Calibre metadata file after the last pass
     resume_tries = 0,  -- wake checks that found Wi-Fi still down
+    last_quote = nil,  -- quotes.lua: not the same line twice in a row
 }
 
 local function settingsDir()
@@ -142,6 +144,31 @@ end
 local function notifyQuietly(text)
     local Notification = require("ui/widget/notification")
     UIManager:show(Notification:new{ text = text, timeout = 5 })
+end
+
+--- Says that books arrived with a line from a famous book (quotes.lua).
+-- Over a page only the line; otherwise also its source and the new titles.
+local function announceBooks(delivered)
+    local n = #delivered
+    -- KOReader never seeds math.random at start, and seeding it is not this
+    -- plugin's business: the clock's microseconds are random enough
+    local line, source, text = quotes.pick(n, Shared.last_quote, function(m)
+        return (os.time() + math.floor(os.clock() * 1e6)) % m + 1
+    end)
+    Shared.last_quote = text
+    if reading() then
+        notifyQuietly(line)
+        return
+    end
+    local titles = {}
+    for i = 1, math.min(n, 3) do
+        titles[i] = delivered[i].title or (delivered[i].path or ""):match("[^/]*$")
+    end
+    if n > 3 then
+        titles[#titles + 1] = T(_("and %1 more"), n - 3)
+    end
+    notify(line .. "\n" .. T(_("from %1"), source) .. "\n\n"
+        .. T(_("New: %1"), table.concat(titles, ", ")), 6)
 end
 
 local function caFile()
@@ -589,12 +616,7 @@ local function onPullDone(res, manual)
     if actions.new_books > 0 then
         local folder = resolveFolder(false)
         pcall(refreshFileBrowser, folder)
-        local text = T(N_("1 new book", "%1 new books", actions.new_books), actions.new_books)
-        if reading() then
-            notifyQuietly(text)
-        else
-            notify(text, 4)
-        end
+        announceBooks(actions.delivered)
     end
 
     if actions.unpaired then
