@@ -60,6 +60,33 @@ T.describe("save", function()
         T.eq(st.auth_fail, 0)
         T.eq(next(st.item_fail), nil)
     end)
+    T.it("update keys: defaults, round trip, repairs, kept on unpair", function()
+        local st = settings.load(H.fake_store())
+        T.eq(st.update_auto, true)
+        T.eq(st.update_checked, nil)
+        local store = H.fake_store()
+        st = settings.load(store)
+        st.update_auto = false
+        st.update_checked = 123
+        st.update_available = { version = "0.2.0" }
+        st.update_snooze = { version = "0.2.0", till = 999 }
+        settings.save(store, st)
+        local back = settings.load(store)
+        T.eq(back.update_auto, false)
+        T.eq(back.update_checked, 123)
+        T.eq(back.update_available.version, "0.2.0")
+        T.eq(back.update_snooze.till, 999)
+        back.token = "t"
+        settings.unpair(back)
+        T.eq(back.update_auto, false)
+        T.eq(back.update_snooze.version, "0.2.0")
+        local bad = settings.load(H.fake_store({ update_auto = "x", update_checked = "y",
+            update_available = "z", update_snooze = 5 }))
+        T.eq(bad.update_auto, true)
+        T.eq(bad.update_checked, nil)
+        T.eq(bad.update_available, nil)
+        T.eq(bad.update_snooze, nil)
+    end)
     T.it("repairs junk in the new keys", function()
         local st = settings.load(H.fake_store({ item_fail = "x", auth_fail = "y", invalid = {} }))
         T.eq(type(st.item_fail), "table")

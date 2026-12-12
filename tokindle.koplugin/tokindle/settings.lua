@@ -24,6 +24,11 @@ M.KEY_LIST = {
     "item_fail",            -- map id -> failure record (itemfail.lua)
     "auth_fail",            -- 401s in a row without token_revoked
     "invalid",              -- list items the last check could not read
+    -- plugin updates (update.lua); kept on unpair
+    "update_auto",          -- check for updates automatically
+    "update_checked",       -- time of the last update check
+    "update_available",     -- release record of a newer version, or nil
+    "update_snooze",        -- { version, till }: "Not now"
 }
 local KEY_LIST = M.KEY_LIST
 
@@ -33,6 +38,7 @@ M.DEFAULTS = {
     interval_min = 15,
     waiting = 0,
     waiting_more = false,
+    update_auto = true,
 }
 
 M.INTERVALS = { 15, 30, 60, 180 }
@@ -78,6 +84,16 @@ function M.load(store)
     st.invalid = tonumber(st.invalid) or 0
     if type(st.folder) ~= "string" or st.folder == "" then
         st.folder = nil
+    end
+    if type(st.update_auto) ~= "boolean" then
+        st.update_auto = true
+    end
+    st.update_checked = tonumber(st.update_checked)
+    if type(st.update_available) ~= "table" then
+        st.update_available = nil
+    end
+    if type(st.update_snooze) ~= "table" then
+        st.update_snooze = nil
     end
     return st
 end
