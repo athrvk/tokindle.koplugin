@@ -57,6 +57,19 @@ T.describe("rotate", function()
         T.eq(res.status, "next_refused")
     end)
 
+    T.it("settle: token_revoked drops the new token too; the old one decides whether this is unpaired", function()
+        -- a token_next left over from an older pairing must not unpair this one
+        local res = { status = "revoked", list_kind = "revoked" }
+        T.eq(settle(res, "b"), "a nil")
+        T.eq(res.status, "next_refused")
+    end)
+
+    T.it("settle: a refusal counts more than books left in the journal", function()
+        local res = { status = "unauthorized", list_kind = "unauthorized", token_refused = true,
+            delivered = { { id = "1" } } }
+        T.eq(settle(res, "b"), "a nil")
+    end)
+
     T.it("settle: any other answer, or none, changes nothing", function()
         for _, res in ipairs({ {}, { status = "aborted", delivered = {} }, { status = "offline" },
             { status = "unauthorized", list_kind = "unauthorized" },

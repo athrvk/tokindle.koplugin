@@ -1689,12 +1689,27 @@ T.describe("main.lua token rotation (stubbed KOReader and server)", function()
         T.ok(timer, "when the oldest check leaves the hour")
     end)
 
-    T.it("token_revoked on the new token unpairs, as today", function()
+    T.it("token_revoked on the new token: the old one is asked too, then this unpairs", function()
         local _, items = paired({ token_next = "tok-1" })
         env.server.revoked = true
         check(items)
+        T.eq(slots(), "tok-0 nil")
+        T.no(texts():find("This device was unpaired", 1, true))
+        run_child()
+        T.eq(table.concat(env.server.seen, ","), "/v1/inbox tok-1,/v1/inbox tok-0")
         T.ok(texts():find("This device was unpaired", 1, true))
         T.eq(slots(), "nil nil")
+    end)
+
+    T.it("a token_next left over from an older, revoked pairing does not unpair this one", function()
+        local _, items = paired({ token_next = "tok-old" })
+        env.server.fail["/v1/inbox"] = function() return 401, { error = "token_revoked" } end
+        check(items)
+        env.server.fail = {}
+        run_child()
+        T.eq(env.server.last(), "/v1/inbox tok-0")
+        T.eq(slots(), "tok-0 nil")
+        T.no(texts():find("This device was unpaired", 1, true))
     end)
 
     T.it("offline, 429, 5xx and proxy pages on the new token change nothing", function()

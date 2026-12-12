@@ -12,7 +12,7 @@ State fields (kept in the plugin's settings):
    token_next. `token` is not touched: the server takes both until the new one
    is used.
 3. Requests now use token_next (only if it is really on disk). A 2xx makes it
-   the token. A 401 invalid_token drops it. Any other answer, or none, proves
+   the token. A 401 for it drops it. Any other answer, or none, proves
    nothing and changes nothing.
 
 So a lost reply, a crash or a full disk always leaves a token that works.
@@ -55,18 +55,20 @@ end
 
 --- Applies what a finished check proves about token_next. `used` is the token
 -- the check sent. A refused token_next turns res.status into "next_refused",
--- which is not an error: the old token still works.
+-- which is not an error: the next check asks with the old token. That holds
+-- for token_revoked too: token_next may be left over from an older pairing,
+-- so only the old token's answer can unpair the device.
 function M.settle(st, res, used)
     if not st.token_next or used ~= st.token_next then
         return
     end
-    -- a saved book (maybe only known from the journal) means the list answered
-    if res.list_kind == "ok" or res.list_kind == "empty" or #(res.delivered or {}) > 0 then
-        st.token = st.token_next
-        st.token_next = nil
-    elseif res.token_refused then
+    if res.token_refused or res.list_kind == "revoked" then
         st.token_next = nil
         res.status = "next_refused"
+    -- a saved book (maybe only known from the journal) means the list answered
+    elseif res.list_kind == "ok" or res.list_kind == "empty" or #(res.delivered or {}) > 0 then
+        st.token = st.token_next
+        st.token_next = nil
     end
 end
 
