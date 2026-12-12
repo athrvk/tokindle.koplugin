@@ -57,7 +57,7 @@ local pull = require("tokindle/pull")
 local tls = require("tokindle/tls")
 local transport = require("tokindle/transport")
 
-local VERSION = "0.1.6"
+local VERSION = "0.1.7"
 
 -- JSON codec backed by KOReader's rapidjson binding.
 local codec = {
@@ -106,6 +106,7 @@ local Shared = {
     meta_seen = nil,   -- mtime of the Calibre metadata file after the last pass
     resume_tries = 0,  -- wake checks that found Wi-Fi still down
     last_quote = nil,  -- quotes.lua: not the same line twice in a row
+    arrived = nil,     -- { box, titles }: the books message nobody tapped away yet
 }
 
 local function settingsDir()
@@ -157,9 +158,19 @@ local function notifyQuietly(text)
 end
 
 --- Says that books arrived with a line from a famous book (quotes.lua).
--- Over a page only the line; otherwise also its source and the new titles.
+-- Over a page only the line, for a few seconds; otherwise also its source and
+-- the new titles, until it is tapped away, so there is time to read it. Books
+-- that arrive while it still waits join it: there is never a second box.
 local function announceBooks(delivered)
-    local n = #delivered
+    local titles = {}
+    if not reading() and Shared.arrived then
+        titles = Shared.arrived.titles
+        UIManager:close(Shared.arrived.box)
+    end
+    for _, book in ipairs(delivered) do
+        titles[#titles + 1] = book.title or (book.path or ""):match("[^/]*$")
+    end
+    local n = #titles
     -- KOReader never seeds math.random at start, and seeding it is not this
     -- plugin's business: the clock's microseconds are random enough
     local line, source, text = quotes.pick(n, Shared.last_quote, function(m)
@@ -170,15 +181,21 @@ local function announceBooks(delivered)
         notifyQuietly(line)
         return
     end
-    local titles = {}
-    for i = 1, math.min(n, 3) do
-        titles[i] = delivered[i].title or (delivered[i].path or ""):match("[^/]*$")
-    end
+    local named = table.concat(titles, ", ", 1, math.min(n, 3))
     if n > 3 then
-        titles[#titles + 1] = T(_("and %1 more"), n - 3)
+        named = named .. ", " .. T(_("and %1 more"), n - 3)
     end
-    notify(line .. "\n" .. T(_("from %1"), source) .. "\n\n"
-        .. T(_("New: %1"), table.concat(titles, ", ")), 6)
+    local arrived = { titles = titles }
+    arrived.box = InfoMessage:new{
+        text = line .. "\n" .. T(_("from %1"), source) .. "\n\n" .. T(_("New: %1"), named),
+        dismiss_callback = function()
+            if Shared.arrived == arrived then
+                Shared.arrived = nil
+            end
+        end,
+    }
+    Shared.arrived = arrived
+    UIManager:show(arrived.box)
 end
 
 local function caFile()
