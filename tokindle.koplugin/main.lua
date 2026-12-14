@@ -57,7 +57,7 @@ local pull = require("tokindle/pull")
 local tls = require("tokindle/tls")
 local transport = require("tokindle/transport")
 
-local VERSION = "0.1.8"
+local VERSION = "0.1.9"
 
 -- JSON codec backed by KOReader's rapidjson binding.
 local codec = {
