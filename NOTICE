@@ -22,4 +22,8 @@ Third-party file:
   by Ubuntu (ca-certificates 20261130ubuntu0.26.04.1). It is licensed under
   the Mozilla Public License 2.0: https://mozilla.org/MPL/2.0/
 
+Logo:
+- tokindle.koplugin/icons/tokindle.png is the toKindle logo. It is not covered
+  by the AGPL; all rights reserved.
+
 SPDX-License-Identifier: AGPL-3.0-or-later
