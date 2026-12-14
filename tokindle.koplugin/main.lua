@@ -1829,7 +1829,21 @@ local function addToSimpleUIPanel(id)
     store:saveSetting("simpleui_qs_bar_slots", slots)
 end
 
---- An "Inbox" button with our icon in SimpleUI, when it is installed:
+--- 0.1.9 called the button "Inbox" and marked it added with `true`. Renames it
+-- once, unless the user has given it another name.
+local function renameSimpleUIButton(QA, st)
+    for _i, id in ipairs(QA.getCustomQAList()) do
+        local c = QA.getCustomQAConfig(id)
+        if c.plugin_key == "tokindle" and c.label == _("Inbox") then
+            QA.saveCustomQAConfig(id, _("Sync"), c.path, c.collection, c.icon, c.plugin_key,
+                c.plugin_method, c.dispatcher_action, c.qa_folder)
+        end
+    end
+    st.sui_button = 2
+    save()
+end
+
+--- A "Sync" button with our icon in SimpleUI, when it is installed:
 -- saved like one the user made (SimpleUI forgets, at every start, buttons that
 -- another plugin only registers at run time) and put in the swipe-down panel.
 -- It calls the plugin directly, as an event would not reach it from SimpleUI's
@@ -1837,7 +1851,9 @@ end
 local function addSimpleUIButton(path)
     local QA = package.loaded["features/sui_quickactions"]
     local st = getState()
-    if st.sui_button or type(QA) ~= "table" or not QA.saveCustomQAConfig then return end
+    if type(QA) ~= "table" or not QA.saveCustomQAConfig then return end
+    if st.sui_button == true then return renameSimpleUIButton(QA, st) end
+    if st.sui_button then return end
     local list = QA.getCustomQAList()
     local mine = false
     for _, id in ipairs(list) do
@@ -1846,13 +1862,13 @@ local function addSimpleUIButton(path)
     end
     if not mine then
         local id = QA.nextCustomQAId()
-        QA.saveCustomQAConfig(id, _("Inbox"), nil, nil, path .. "/icons/tokindle.png",
+        QA.saveCustomQAConfig(id, _("Sync"), nil, nil, path .. "/icons/tokindle.png",
             "tokindle", "checkInbox")
         list[#list + 1] = id
         QA.saveCustomQAList(list)
         addToSimpleUIPanel(id)
     end
-    st.sui_button = true
+    st.sui_button = 2
     save()
 end
 

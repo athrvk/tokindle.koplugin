@@ -2179,7 +2179,7 @@ T.describe("shortcuts (gestures and SimpleUI)", function()
         local p = load_plugin({ before = simpleui })
         T.eq(#env.sui.list, 1)
         local q = env.sui.cfg[env.sui.list[1]]
-        T.eq(q.label, "Inbox") -- longer ones are cut off in the panel
+        T.eq(q.label, "Sync") -- longer ones are cut off in the panel
         -- called on the plugin itself: an event would not reach it from
         -- SimpleUI's home screen
         T.eq(q.plugin_key, "tokindle")
@@ -2225,6 +2225,38 @@ T.describe("shortcuts (gestures and SimpleUI)", function()
         again()
         T.eq(#env.sui.list, 0, "not brought back")
         T.eq(#env.sui.settings[SLOTS], 0)
+    end)
+
+    --- A button as 0.1.9 saved it, under `label`, with its "added" mark.
+    local function from_019(label, mark)
+        return function(e)
+            simpleui(e)
+            e.sui.list = { "custom_qa_1" }
+            e.sui.cfg.custom_qa_1 = { label = label, icon = "i.png",
+                plugin_key = "tokindle", plugin_method = "checkInbox" }
+            e.disk = { main = { sui_button = mark }, mtime = os.time() }
+        end
+    end
+
+    T.it("renames the Inbox button that 0.1.9 made", function()
+        load_plugin({ before = from_019("Inbox", true) })
+        local q = env.sui.cfg.custom_qa_1
+        T.eq(q.label, "Sync")
+        T.eq(q.icon, "i.png")
+        T.eq(q.plugin_key, "tokindle")
+        T.eq(q.plugin_method, "checkInbox")
+        T.eq(#env.sui.list, 1, "no second button")
+        T.eq(env.disk.main.sui_button, 2, "remembered")
+    end)
+
+    T.it("keeps a name the user gave that button", function()
+        load_plugin({ before = from_019("Mine", true) })
+        T.eq(env.sui.cfg.custom_qa_1.label, "Mine")
+    end)
+
+    T.it("renames once only", function()
+        load_plugin({ before = from_019("Inbox", 2) })
+        T.eq(env.sui.cfg.custom_qa_1.label, "Inbox")
     end)
 
     T.it("does not add a second one next to a button the user made", function()

@@ -31,7 +31,7 @@ M.KEY_LIST = {
     "update_available",     -- release record of a newer version, or nil
     "update_snooze",        -- { version, till }: "Not now"
     "update_ask",           -- true: announced over an open book, still to ask
-    "sui_button",           -- true: the SimpleUI button was added once; kept on unpair
+    "sui_button",           -- 2: the SimpleUI button was added once (true: by 0.1.9); kept on unpair
 }
 local KEY_LIST = M.KEY_LIST
 

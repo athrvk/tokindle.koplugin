@@ -76,7 +76,7 @@ To uninstall, delete the folder and the settings file
   Wi-Fi on.
 - **Shortcuts**: a gesture or profile can run "toKindle: check inbox". With
   SimpleUI installed, an
-  "Inbox" button with the toKindle icon is added once to its quick actions, and
+  "Sync" button with the toKindle icon is added once to its quick actions, and
   to the swipe-down panel if that has a free place (it holds six; if full, swap
   it in from the panel's settings).
 - **Status**: last check, last success, books still waiting on the server,
