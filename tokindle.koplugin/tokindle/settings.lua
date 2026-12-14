@@ -46,7 +46,9 @@ M.DEFAULTS = {
 -- 90 seconds, kept in minutes like the others: versions that do not know it
 -- fall back to the default.
 M.FAST_INTERVAL = 1.5
-M.INTERVALS = { M.FAST_INTERVAL, 15, 30, 60, 180 }
+M.INTERVALS = { M.FAST_INTERVAL, 15, 60 }
+-- choices of earlier versions -> the choice that replaces them
+local MOVED_INTERVALS = { [30] = 15, [180] = 60 }
 
 local function valid_interval(n)
     for _, v in ipairs(M.INTERVALS) do
@@ -77,6 +79,7 @@ function M.load(store)
     if type(st.auto_check) ~= "boolean" then
         st.auto_check = true
     end
+    st.interval_min = MOVED_INTERVALS[st.interval_min] or st.interval_min
     if not valid_interval(st.interval_min) then
         st.interval_min = 15
     end

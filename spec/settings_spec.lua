@@ -30,10 +30,18 @@ T.describe("load", function()
 end)
 
 T.describe("check interval", function()
-    T.it("keeps 90 seconds (1.5 min), the first choice; the default stays 15", function()
-        T.eq(settings.INTERVALS[1], 1.5)
-        T.eq(settings.load(H.fake_store({ interval_min = 1.5 })).interval_min, 1.5)
+    local function loaded(v)
+        return settings.load(H.fake_store({ interval_min = v })).interval_min
+    end
+    T.it("has exactly three: 90 seconds (1.5 min), 15 min (default), 1 hour", function()
+        T.eq(table.concat(settings.INTERVALS, " "), "1.5 15 60")
+        for _, v in ipairs(settings.INTERVALS) do T.eq(loaded(v), v) end
         T.eq(settings.load(H.fake_store()).interval_min, 15)
+    end)
+    T.it("moves a removed choice to the nearest one, anything else to 15", function()
+        T.eq(loaded(30), 15)
+        T.eq(loaded(180), 60)
+        for _, v in ipairs({ 7, 90, 0, "30", true }) do T.eq(loaded(v), 15, tostring(v)) end
     end)
 end)
 
@@ -49,13 +57,13 @@ T.describe("save", function()
         T.eq(store.flushed, 1)
     end)
     T.it("unpair clears the token but keeps preferences", function()
-        local st = settings.load(H.fake_store({ token = "t", folder = "/books", interval_min = 30 }))
+        local st = settings.load(H.fake_store({ token = "t", folder = "/books", interval_min = 60 }))
         st.last_error = "x"
         settings.unpair(st)
         T.eq(st.token, nil)
         T.eq(st.last_error, nil)
         T.eq(st.folder, "/books")
-        T.eq(st.interval_min, 30)
+        T.eq(st.interval_min, 60)
     end)
     T.it("the next token: checked on load, saved, cleared on unpair", function()
         T.eq(settings.load(H.fake_store({ token = "t", token_next = "n" })).token_next, "n")

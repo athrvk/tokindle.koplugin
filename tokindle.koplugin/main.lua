@@ -1483,6 +1483,7 @@ local function statusText()
         T(_("Delivery folder: %1"), folderLabel()),
         T(_("Automatic checks: %1"), not st.auto_check and _("off")
             or st.interval_min == settings.FAST_INTERVAL and _("every 90 seconds")
+            or st.interval_min == 60 and _("every hour")
             or T(_("every %1 min"), st.interval_min)),
     }
     local held, next_try = itemfail.held(st.item_fail or {}, os.time())
@@ -1512,18 +1513,15 @@ local function statusText()
 end
 
 local function intervalItems()
+    local labels = {
+        [settings.FAST_INTERVAL] = _("Fast: every 90 seconds (uses more battery)"),
+        [15] = _("Normal: every 15 minutes"),
+        [60] = _("Battery saver: every hour"),
+    }
     local items = {}
     for _i, m in ipairs(settings.INTERVALS) do
-        local text
-        if m == settings.FAST_INTERVAL then
-            text = _("90 seconds")
-        elseif m < 60 then
-            text = T(_("%1 minutes"), m)
-        else
-            text = T(N_("1 hour", "%1 hours", m / 60), m / 60)
-        end
         items[#items + 1] = {
-            text = text,
+            text = labels[m],
             checked_func = function() return getState().interval_min == m end,
             radio = true,
             callback = safe("interval", function()
@@ -1603,9 +1601,11 @@ local function settingsItems()
             text_func = function()
                 local minutes = getState().interval_min
                 if minutes == settings.FAST_INTERVAL then
-                    return _("Check interval: 90 seconds")
+                    return _("Check interval: Fast")
+                elseif minutes == 60 then
+                    return _("Check interval: Battery saver")
                 end
-                return T(_("Check interval: %1 min"), minutes)
+                return _("Check interval: Normal")
             end,
             sub_item_table_func = intervalItems,
             separator = true,
@@ -1748,6 +1748,8 @@ local function inboxItems()
                 if st.auto_check then
                     if st.interval_min == settings.FAST_INTERVAL then
                         return _("Asks the server for new books now. Automatic checks also run every 90 seconds while the device is awake.")
+                    elseif st.interval_min == 60 then
+                        return _("Asks the server for new books now. Automatic checks also run every hour while the device is awake.")
                     end
                     return T(_("Asks the server for new books now. Automatic checks also run every %1 minutes while the device is awake."), st.interval_min)
                 end
@@ -1779,6 +1781,8 @@ local function inboxItems()
                 if st.auto_check then
                     if st.interval_min == settings.FAST_INTERVAL then
                         return _("Settings: every 90 seconds")
+                    elseif st.interval_min == 60 then
+                        return _("Settings: every hour")
                     end
                     return T(_("Settings: every %1 min"), st.interval_min)
                 end

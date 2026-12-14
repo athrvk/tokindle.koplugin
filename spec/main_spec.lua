@@ -388,7 +388,7 @@ T.describe("main.lua (stubbed KOReader)", function()
         local s = find_item(items, "Settings").sub_item_table_func()
         T.ok(find_item(s, "Delivery folder"))
         local interval = find_item(s, "Check interval")
-        T.eq(#interval.sub_item_table_func(), 5)
+        T.eq(#interval.sub_item_table_func(), 3)
         find_item(s, "Delivery folder").callback()
         T.ok(env.chose_dir)
     end)
@@ -1715,14 +1715,14 @@ T.describe("main.lua token rotation (stubbed KOReader and server)", function()
     end)
 
     T.it("first use refused, automatic check: tried again after the debounce", function()
-        local p = paired({ token_next = "tok-gone", interval_min = 180 })
+        local p = paired({ token_next = "tok-gone", interval_min = 60 })
         p:onNetworkConnected()
         take(5).f()
         run_child()
         T.eq(slots(), "tok-0 nil")
         T.eq(#env.child_fns, 1)
         local retry = take(60)
-        T.ok(retry, "soon, not after the 3 h interval")
+        T.ok(retry, "soon, not after the 1 h interval")
         with_clock(61, function()
             retry.f()
             run_child()
@@ -1982,26 +1982,57 @@ T.describe("main.lua: the 90 second interval", function()
         return t[1].s
     end
 
-    T.it("90 seconds is the first choice and every text says so", function()
-        local _, menu = started(15)
+    --- Every text that shows the interval, as one menu renders it.
+    local function shown_texts(menu)
+        env.shown = {}
         local items = menu.tokindle.sub_item_table_func()
-        local interval = find_item(settings_of(items), "Check interval")
-        local choices = interval.sub_item_table_func()
-        T.eq(choices[1].text, "90 seconds")
-        T.eq(choices[2].text, "15 minutes")
-        T.no(choices[1].checked_func())
-        choices[1].callback()
-        T.ok(choices[1].checked_func())
-        T.eq(env.disk.main.interval_min, 1.5)
-        T.eq(timer_secs(), 90)
-
         find_item(items, "Inbox:").callback()
-        T.ok(texts():find("Automatic checks: every 90 seconds", 1, true), texts())
-        T.eq(find_item(items, "Settings").text_func(), "Settings: every 90 seconds")
-        T.eq(interval.text_func(), "Check interval: 90 seconds")
-        T.eq(find_item(items, "Check now").help_text_func(),
-            "Asks the server for new books now. Automatic checks also run every 90 seconds while the device is awake.")
-        T.no(texts():find("1.5", 1, true))
+        return {
+            status = texts():match("Automatic checks: [^\n]*"),
+            settings = find_item(items, "Settings").text_func(),
+            row = find_item(settings_of(items), "Check interval").text_func(),
+            help = find_item(items, "Check now").help_text_func(),
+        }
+    end
+
+    local function help_text(every)
+        return "Asks the server for new books now. Automatic checks also run " .. every
+            .. " while the device is awake."
+    end
+
+    T.it("offers three named choices, and every other text says the time", function()
+        local _, menu = started(15)
+        local interval = find_item(settings_of(menu.tokindle.sub_item_table_func()), "Check interval")
+        local choices = interval.sub_item_table_func()
+        T.eq(#choices, 3)
+        for i, c in ipairs({
+            { label = "Fast: every 90 seconds (uses more battery)", min = 1.5, secs = 90,
+                name = "Fast", every = "every 90 seconds", help = "every 90 seconds" },
+            { label = "Normal: every 15 minutes", min = 15, secs = 900,
+                name = "Normal", every = "every 15 min", help = "every 15 minutes" },
+            { label = "Battery saver: every hour", min = 60, secs = 3600,
+                name = "Battery saver", every = "every hour", help = "every hour" },
+        }) do
+            T.eq(choices[i].text, c.label)
+            choices[i].callback()
+            T.ok(choices[i].checked_func())
+            T.eq(env.disk.main.interval_min, c.min)
+            T.eq(timer_secs(), c.secs)
+            local got = shown_texts(menu)
+            T.eq(got.status, "Automatic checks: " .. c.every)
+            T.eq(got.settings, "Settings: " .. c.every)
+            T.eq(got.row, "Check interval: " .. c.name)
+            T.eq(got.help, help_text(c.help))
+        end
+    end)
+
+    T.it("a removed choice that was stored shows as the one it moved to", function()
+        for _, c in ipairs({ { 30, "Normal", "every 15 min" }, { 180, "Battery saver", "every hour" } }) do
+            local _, menu = started(c[1])
+            local got = shown_texts(menu)
+            T.eq(got.row, "Check interval: " .. c[2])
+            T.eq(got.settings, "Settings: " .. c[3])
+        end
     end)
 
     T.it("without standby the timer stays at 90 s while Wi-Fi is down", function()
@@ -2063,7 +2094,7 @@ T.describe("main.lua: the 90 second interval", function()
     end)
 
     T.it("a network connection does not push away a timer that was not slowed", function()
-        for _, c in ipairs({ { 1.5, false }, { 30, true } }) do
+        for _, c in ipairs({ { 1.5, false }, { 60, true } }) do
             local now = os.time()
             local p = started(c[1], { standby = c[2],
                 sched = { last_attempt = now, failures = 0, not_before = 0, recent = { now } } })
@@ -2075,7 +2106,7 @@ T.describe("main.lua: the 90 second interval", function()
     end)
 
     T.it("longer intervals are the same with Wi-Fi down", function()
-        started(30, { standby = true, wifi_off = true })
-        T.eq(timer_secs(), 1800)
+        started(60, { standby = true, wifi_off = true })
+        T.eq(timer_secs(), 3600)
     end)
 end)
