@@ -24,7 +24,7 @@ M.BASE_DELAY = 60
 M.MAX_DELAY = 3600
 -- The server's limit on GET /v1/inbox per device token per hour. The only
 -- place this number lives; change it here if the server limit changes.
-M.LIST_CALLS_PER_HOUR = 12
+M.LIST_CALLS_PER_HOUR = 60
 M.MANUAL_RESERVE = 4
 M.AUTO_PER_HOUR = M.LIST_CALLS_PER_HOUR - M.MANUAL_RESERVE
 -- At most this many inbox pages (list calls) in one check.

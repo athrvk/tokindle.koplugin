@@ -527,6 +527,18 @@ local function unscheduleAll()
     UIManager:unschedule(Shared.offerAfterBook)
 end
 
+local function wifiLooksUp()
+    -- Cheap checks only; the real "online" test (a DNS lookup) runs in the child.
+    local NetworkMgr = require("ui/network/manager")
+    local ok, on = pcall(function()
+        return NetworkMgr:isWifiOn() and NetworkMgr:isConnected()
+    end)
+    if not ok then
+        return true
+    end
+    return on and true or false
+end
+
 --- (Re)arms the one periodic timer. With keep = true, an armed timer is
 -- left alone (opening a book must not push the next check further away).
 -- With soon = true, the check runs as soon as the limits allow.
@@ -541,7 +553,16 @@ function Shared.reschedule(keep, soon)
     if not st.token or not st.auto_check or Shared.suspended then
         return
     end
-    local delay = schedule.next_delay(st.sched, now, soon and 0 or st.interval_min * 60)
+    local minutes = st.interval_min
+    -- Every 90 s is too often for a device that can standby while it has no
+    -- Wi-Fi to check with. A Kindle keeps 90 s: Wi-Fi takes a while to return
+    -- after a wake, and a refused check costs nothing.
+    Shared.timer_slow = minutes == settings.FAST_INTERVAL
+        and Device.canStandby and Device:canStandby() and not wifiLooksUp()
+    if Shared.timer_slow then
+        minutes = 15
+    end
+    local delay = schedule.next_delay(st.sched, now, soon and 0 or minutes * 60)
     Shared.timer_due = now + delay
     UIManager:scheduleIn(delay, Shared.onTimer)
 end
@@ -557,18 +578,6 @@ local function batteryLow()
         return type(cap) == "number" and cap > 0 and cap < 15 and not charging
     end)
     return ok and low
-end
-
-local function wifiLooksUp()
-    -- Cheap checks only; the real "online" test (a DNS lookup) runs in the child.
-    local NetworkMgr = require("ui/network/manager")
-    local ok, on = pcall(function()
-        return NetworkMgr:isWifiOn() and NetworkMgr:isConnected()
-    end)
-    if not ok then
-        return true
-    end
-    return on and true or false
 end
 
 local function refreshFileBrowser(folder)
@@ -825,6 +834,10 @@ end)
 
 Shared.onNetworkCheck = safe("network", function()
     Shared.startPull(false)
+    -- Wi-Fi is back: a slowed timer returns to 90 s, also after a refused check
+    if Shared.timer_slow then
+        Shared.reschedule()
+    end
 end)
 
 ---------------------------------------------------------------- updates
@@ -1468,8 +1481,9 @@ local function statusText()
         T(_("Last success: %1"), when(st.last_ok)),
         T(_("Waiting on the server: %1"), tostring(st.waiting or 0) .. (st.waiting_more and "+" or "")),
         T(_("Delivery folder: %1"), folderLabel()),
-        T(_("Automatic checks: %1"), st.auto_check
-            and T(_("every %1 min"), st.interval_min) or _("off")),
+        T(_("Automatic checks: %1"), not st.auto_check and _("off")
+            or st.interval_min == settings.FAST_INTERVAL and _("every 90 seconds")
+            or T(_("every %1 min"), st.interval_min)),
     }
     local held, next_try = itemfail.held(st.item_fail or {}, os.time())
     if held > 0 then
@@ -1500,8 +1514,16 @@ end
 local function intervalItems()
     local items = {}
     for _i, m in ipairs(settings.INTERVALS) do
+        local text
+        if m == settings.FAST_INTERVAL then
+            text = _("90 seconds")
+        elseif m < 60 then
+            text = T(_("%1 minutes"), m)
+        else
+            text = T(N_("1 hour", "%1 hours", m / 60), m / 60)
+        end
         items[#items + 1] = {
-            text = m < 60 and T(_("%1 minutes"), m) or T(N_("1 hour", "%1 hours", m / 60), m / 60),
+            text = text,
             checked_func = function() return getState().interval_min == m end,
             radio = true,
             callback = safe("interval", function()
@@ -1579,7 +1601,11 @@ local function settingsItems()
         },
         {
             text_func = function()
-                return T(_("Check interval: %1 min"), getState().interval_min)
+                local minutes = getState().interval_min
+                if minutes == settings.FAST_INTERVAL then
+                    return _("Check interval: 90 seconds")
+                end
+                return T(_("Check interval: %1 min"), minutes)
             end,
             sub_item_table_func = intervalItems,
             separator = true,
@@ -1720,6 +1746,9 @@ local function inboxItems()
             help_text_func = function()
                 local st = getState()
                 if st.auto_check then
+                    if st.interval_min == settings.FAST_INTERVAL then
+                        return _("Asks the server for new books now. Automatic checks also run every 90 seconds while the device is awake.")
+                    end
                     return T(_("Asks the server for new books now. Automatic checks also run every %1 minutes while the device is awake."), st.interval_min)
                 end
                 return _("Asks the server for new books now. Automatic checks are off, so this is the way to get them.")
@@ -1748,6 +1777,9 @@ local function inboxItems()
             text_func = function()
                 local st = getState()
                 if st.auto_check then
+                    if st.interval_min == settings.FAST_INTERVAL then
+                        return _("Settings: every 90 seconds")
+                    end
                     return T(_("Settings: every %1 min"), st.interval_min)
                 end
                 return _("Settings: automatic checks off")

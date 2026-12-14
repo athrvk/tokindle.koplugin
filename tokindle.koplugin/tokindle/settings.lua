@@ -43,7 +43,10 @@ M.DEFAULTS = {
     update_auto = true,
 }
 
-M.INTERVALS = { 15, 30, 60, 180 }
+-- 90 seconds, kept in minutes like the others: versions that do not know it
+-- fall back to the default.
+M.FAST_INTERVAL = 1.5
+M.INTERVALS = { M.FAST_INTERVAL, 15, 30, 60, 180 }
 
 local function valid_interval(n)
     for _, v in ipairs(M.INTERVALS) do

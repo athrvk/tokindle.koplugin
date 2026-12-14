@@ -105,6 +105,21 @@ T.describe("hourly budget (I6)", function()
         -- an hour after the first check, one slot is free again
         T.ok(schedule.can_auto(st, 100000 + 3600))
     end)
+    T.it("60 an hour, 4 of them kept for Check now", function()
+        T.eq(schedule.LIST_CALLS_PER_HOUR, 60)
+        T.eq(schedule.MANUAL_RESERVE, 4)
+        T.eq(schedule.AUTO_PER_HOUR, 56)
+    end)
+    T.it("checks every 90 s never run out of the hour's budget", function()
+        local st = schedule.new()
+        local t = 100000
+        for _ = 1, 100 do
+            T.ok(schedule.can_auto(st, t))
+            schedule.started(st, t)
+            T.eq(schedule.next_delay(st, t, 90), 90)
+            t = t + 90
+        end
+    end)
     T.it("manual checks count against the budget too", function()
         local st = schedule.new()
         for i = 1, schedule.AUTO_PER_HOUR do schedule.started(st, 1000 + i) end
@@ -113,7 +128,7 @@ T.describe("hourly budget (I6)", function()
     T.it("the timer waits for a free slot", function()
         local st = schedule.new()
         for i = 1, schedule.AUTO_PER_HOUR do schedule.started(st, 1000 + i * 10) end
-        T.eq(schedule.next_delay(st, 1200, 60), 1000 + 10 + 3600 - 1200)
+        T.eq(schedule.next_delay(st, 2000, 60), 1000 + 10 + 3600 - 2000)
     end)
     T.it("drops checks from the future (clock went back) and junk", function()
         local st = schedule.new()

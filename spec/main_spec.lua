@@ -75,6 +75,8 @@ local function install_stubs()
             screen = { getWidth = function() return 1236 end, getHeight = function() return 1648 end },
             isKobo = function() return false end,
             isKindle = function() return true end,
+            -- nil: a Device without the method
+            canStandby = env.can_standby ~= nil and function() return env.can_standby end or nil,
             getPowerDevice = function()
                 return { getCapacity = function() return env.capacity or 80 end,
                          isCharging = function() return false end,
@@ -386,7 +388,7 @@ T.describe("main.lua (stubbed KOReader)", function()
         local s = find_item(items, "Settings").sub_item_table_func()
         T.ok(find_item(s, "Delivery folder"))
         local interval = find_item(s, "Check interval")
-        T.eq(#interval.sub_item_table_func(), 4)
+        T.eq(#interval.sub_item_table_func(), 5)
         find_item(s, "Delivery folder").callback()
         T.ok(env.chose_dir)
     end)
@@ -1732,7 +1734,9 @@ T.describe("main.lua token rotation (stubbed KOReader and server)", function()
 
     T.it("first use refused with the hourly budget used up: the retry waits for room", function()
         local recent = {}
-        for i = 1, 7 do recent[i] = os.time() - 600 end
+        -- one slot left: the refused call takes it
+        local room = require("tokindle/schedule").AUTO_PER_HOUR - 1
+        for i = 1, room do recent[i] = os.time() - 600 end
         local p = paired({ token_next = "tok-gone", sched = { recent = recent } })
         p:onNetworkConnected()
         take(5).f()
@@ -1949,3 +1953,129 @@ for _, name in ipairs({ "tokindle/transport", "socketutil", "socket.http", "ssl.
     "socket.url", "ltn12", "util", "ffi/sha2" }) do
     package.loaded[name] = nil
 end
+
+T.describe("main.lua: the 90 second interval", function()
+    --- A paired device that starts with `interval` chosen. opts: standby
+    -- (what Device:canStandby() says; nil: no such method), wifi_off, sched.
+    local function started(interval, opts)
+        opts = opts or {}
+        return load_plugin({ before = function(e)
+            e.disk.main = { token = "tok", interval_min = interval, sched = opts.sched }
+            e.disk.mtime = os.time()
+            e.can_standby = opts.standby
+            e.wifi_off = opts.wifi_off
+        end })
+    end
+
+    --- The periodic timer: the only thing scheduled a minute or more ahead.
+    local function timers()
+        local out = {}
+        for _, s in ipairs(env.scheduled) do
+            if s.s >= 60 then out[#out + 1] = s end
+        end
+        return out
+    end
+
+    local function timer_secs()
+        local t = timers()
+        T.eq(#t, 1, "one periodic timer")
+        return t[1].s
+    end
+
+    T.it("90 seconds is the first choice and every text says so", function()
+        local _, menu = started(15)
+        local items = menu.tokindle.sub_item_table_func()
+        local interval = find_item(settings_of(items), "Check interval")
+        local choices = interval.sub_item_table_func()
+        T.eq(choices[1].text, "90 seconds")
+        T.eq(choices[2].text, "15 minutes")
+        T.no(choices[1].checked_func())
+        choices[1].callback()
+        T.ok(choices[1].checked_func())
+        T.eq(env.disk.main.interval_min, 1.5)
+        T.eq(timer_secs(), 90)
+
+        find_item(items, "Inbox:").callback()
+        T.ok(texts():find("Automatic checks: every 90 seconds", 1, true), texts())
+        T.eq(find_item(items, "Settings").text_func(), "Settings: every 90 seconds")
+        T.eq(interval.text_func(), "Check interval: 90 seconds")
+        T.eq(find_item(items, "Check now").help_text_func(),
+            "Asks the server for new books now. Automatic checks also run every 90 seconds while the device is awake.")
+        T.no(texts():find("1.5", 1, true))
+    end)
+
+    T.it("without standby the timer stays at 90 s while Wi-Fi is down", function()
+        for _, standby in ipairs({ "no method", false }) do
+            if standby == "no method" then standby = nil end
+            started(1.5, { wifi_off = true, standby = standby })
+            T.eq(timer_secs(), 90)
+        end
+    end)
+
+    T.it("refused checks cost nothing and leave the timer armed", function()
+        started(1.5, { wifi_off = true })
+        for _ = 1, 100 do
+            take(90).f()
+            T.eq(timer_secs(), 90)
+        end
+        T.eq(#env.child_fns, 0, "no fork")
+        env.wifi_off = false
+        take(90).f()
+        T.eq(#env.child_fns, 1, "the check runs")
+        T.eq(#env.disk.main.sched.recent, 1, "only the real check is recorded")
+        T.eq(timer_secs(), 90)
+    end)
+
+    T.it("a device that can standby waits 15 minutes while Wi-Fi is down", function()
+        started(1.5, { standby = true, wifi_off = true })
+        T.eq(timer_secs(), 900)
+        take(900).f()
+        T.eq(#env.child_fns, 0)
+        T.eq(timer_secs(), 900, "still armed after the refused check")
+    end)
+
+    T.it("a device that can standby uses 90 s while Wi-Fi is up", function()
+        started(1.5, { standby = true })
+        T.eq(timer_secs(), 90)
+        env.wifi_off = true
+        take(90).f()
+        T.eq(timer_secs(), 900, "Wi-Fi went down")
+    end)
+
+    T.it("back to 90 s when Wi-Fi connects and the check runs", function()
+        local p = started(1.5, { standby = true, wifi_off = true })
+        env.wifi_off = false
+        p:onNetworkConnected()
+        take(5).f()
+        T.eq(#env.child_fns, 1)
+        T.eq(timer_secs(), 90)
+    end)
+
+    T.it("back to 90 s when Wi-Fi connects and the check is refused", function()
+        local now = os.time()
+        local p = started(1.5, { standby = true, wifi_off = true,
+            sched = { last_attempt = now, failures = 0, not_before = 0, recent = { now } } })
+        env.wifi_off = false
+        p:onNetworkConnected()
+        take(5).f()
+        T.eq(#env.child_fns, 0, "refused: checked less than a minute ago")
+        T.eq(timer_secs(), 90)
+    end)
+
+    T.it("a network connection does not push away a timer that was not slowed", function()
+        for _, c in ipairs({ { 1.5, false }, { 30, true } }) do
+            local now = os.time()
+            local p = started(c[1], { standby = c[2],
+                sched = { last_attempt = now, failures = 0, not_before = 0, recent = { now } } })
+            local before = timers()[1]
+            p:onNetworkConnected()
+            take(5).f()
+            T.eq(timers()[1], before, "the same timer")
+        end
+    end)
+
+    T.it("longer intervals are the same with Wi-Fi down", function()
+        started(30, { standby = true, wifi_off = true })
+        T.eq(timer_secs(), 1800)
+    end)
+end)

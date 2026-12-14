@@ -72,7 +72,8 @@ To uninstall, delete the folder and the settings file
   - *Delivery folder*: by default KOReader's Calibre wireless inbox folder if
     it is set; otherwise `/mnt/onboard/Inbox` on Kobo and the KOReader home
     folder elsewhere.
-  - *Check automatically* and *Check interval* (15, 30, 60 or 180 minutes).
+  - *Check automatically* and *Check interval* (90 seconds, or 15, 30, 60 or
+    180 minutes; 15 unless you change it).
 - **Unpair**: forgets the token on this device, resets the server address to
   the default, and (if Wi-Fi is on) tells the server to retire the token.
   Books still waiting on the server for this device are removed with it.
@@ -98,7 +99,11 @@ device name and no token.
 - after the device wakes (about 10 s later; if Wi-Fi is not back yet, again
   at about 25 s and 45 s), when KOReader reports a network connection, and on
   a timer while awake (every 15 minutes by default);
-- at most once a minute and at most 8 times an hour (the server allows 12
+- with 90 seconds chosen, a device that can use standby (some Kobo models)
+  waits 15 minutes while Wi-Fi is off or not connected, and returns to 90
+  seconds when it connects. A Kindle stays at 90 seconds. Checking this often
+  uses more battery;
+- at most once a minute and at most 56 times an hour (the server allows 60
   inbox checks an hour; the rest is kept for Check now), with a growing pause
   after errors in a row (up to 1 hour); a check that still saved a book or
   part of one counts as progress, and the pause starts over at 1 minute;
