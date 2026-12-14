@@ -4,10 +4,11 @@ What the plugin says when books arrive: a line from a famous book in which
 a book arrives. Pure Lua.
 
 Rules for a new line:
-- it must mean "a book (or several) is here" by itself, because while
-  reading it is all the notice says;
+- it must say by itself that something has arrived for the reader (a book,
+  a parcel, a present), because while reading it is all the notice says;
 - word for word from the original, out of copyright, checked against the
-  Project Gutenberg text ("…" marks a start in mid-sentence);
+  Project Gutenberg text. A start in mid-sentence is capitalised, with no
+  "…": the dots read as if the screen had cut the line;
 - at most MAX_CHARS characters: the notice over a page is a single line.
 ]]
 
@@ -17,24 +18,18 @@ M.MAX_CHARS = 52
 
 -- one book arrived
 M.ONE = {
+    { "Here's a book for you", "Vanity Fair" },
     { "I have brought you a book for evening solace", "Jane Eyre" },
-    { "Look, Lucius, here's the book I sought for so", "Julius Caesar" },
-    { "I won't allow myself to open that new book", "Anne of Green Gables" },
-    { "I thought you might like a bit more print", "The Mill on the Floss" },
-    { "Then she opened her new book and began to read.", "Little Women" },
-    { "…the yellow book that Lord Henry had sent him", "The Picture of Dorian Gray" },
-    { "…here's a book for you", "Vanity Fair" },
+    { "I've brought thee a present.", "The Secret Garden" },
+    { "I have only brought you a little parcel", "Jane Eyre" },
 }
 
 -- several did
 M.MANY = {
+    { "A man came to the door and left several parcels.", "A Little Princess" },
+    { "Look at your presents.", "The Railway Children" },
     { "Papa has sent me some more books, Sara", "A Little Princess" },
     { "I got a box of books yesterday", "Anna Karenina" },
-    { "Come and take choice of all my library", "Titus Andronicus" },
-    { "Knowing I loved my books, he furnish'd me", "The Tempest" },
-    { "I should be quarrelling with all my new books", "Middlemarch" },
-    { "Each vacation he brought home a new book or two", "The Mill on the Floss" },
-    { "…came out, a glorious host, to keep me company", "David Copperfield" },
 }
 
 --- A line for `count` new books, never the one in `last` (its text).

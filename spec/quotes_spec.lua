@@ -9,7 +9,7 @@ T.describe("quotes: a line from a book when books arrive", function()
     T.it("every line fits one row over a page, names its book, and appears once", function()
         local seen = {}
         for _, list in ipairs({ quotes.ONE, quotes.MANY }) do
-            T.ok(#list >= 5)
+            T.ok(#list >= 4)
             for _, q in ipairs(list) do
                 T.ok(chars(q[1]) <= quotes.MAX_CHARS, q[1])
                 T.ok(q[2] and q[2] ~= "", q[1])
