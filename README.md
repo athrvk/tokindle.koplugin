@@ -31,9 +31,17 @@ Install both, pair this e-reader and connect Calibre to the same account.
 
 ### From the KOReader App Store
 
-Open the App Store plugin in KOReader, search for `toKindle` or
-`tokindle.koplugin`, and install it. Then restart KOReader and open **Tools > toKindle > Pair
-this device**.
+1. If you don't have the [App Store plugin](https://github.com/omer-faruq/appstore.koplugin)
+   yet: download it from its
+   [releases page](https://github.com/omer-faruq/appstore.koplugin/releases),
+   copy the folder `appstore.koplugin` into KOReader's `plugins` folder (paths
+   under "From source" below) and restart KOReader.
+2. With Wi-Fi on, open **Tools > App Store**. The first time, tap **Refresh**.
+3. Tap the **Filters** row, type `tokindle` in *Search text* and tap **Apply**.
+4. Tap **tokindle.koplugin** (by athrvk), then **Install plugin**.
+5. Choose the file `tokindle.koplugin-<version>.zip`, not "Direct download
+   from repo".
+6. Restart KOReader, then open **Tools > toKindle > Pair this device**.
 
 ### From the release zip
 
