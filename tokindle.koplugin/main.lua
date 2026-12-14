@@ -1712,6 +1712,29 @@ local function unpairDevice(touchmenu_instance)
     })
 end
 
+--- "Check now": from the menu (which is redrawn afterwards), a gesture or a
+-- SimpleUI button.
+function Shared.checkNow(touchmenu_instance)
+    if not getState().token then
+        Shared.startPull(true) -- says to pair first; no Wi-Fi prompt for that
+        return
+    end
+    local NetworkMgr = require("ui/network/manager")
+    -- the only path that may ask to turn Wi-Fi on (spec section 11)
+    NetworkMgr:runWhenOnline(safe("check now online", function()
+        -- set only once the check really runs, so a declined
+        -- Wi-Fi prompt leaves nothing behind
+        Shared.pull_menu = touchmenu_instance
+        Shared.startPull(true)
+        if bg.name() ~= "pull" then
+            -- nothing started (error shown): no completion will come
+            local menu = Shared.pull_menu
+            Shared.pull_menu = nil
+            refreshMenu(menu)
+        end
+    end))
+end
+
 local function inboxItems()
     local items = {
         {
@@ -1728,20 +1751,7 @@ local function inboxItems()
             keep_menu_open = true,
             enabled_func = function() return getState().token ~= nil end,
             callback = safe("check now", function(touchmenu_instance)
-                local NetworkMgr = require("ui/network/manager")
-                -- the only path that may ask to turn Wi-Fi on (spec section 11)
-                NetworkMgr:runWhenOnline(safe("check now online", function()
-                    -- set only once the check really runs, so a declined
-                    -- Wi-Fi prompt leaves nothing behind
-                    Shared.pull_menu = touchmenu_instance
-                    Shared.startPull(true)
-                    if bg.name() ~= "pull" then
-                        -- nothing started (error shown): no completion will come
-                        local menu = Shared.pull_menu
-                        Shared.pull_menu = nil
-                        refreshMenu(menu)
-                    end
-                end))
+                Shared.checkNow(touchmenu_instance)
             end),
             help_text_func = function()
                 local st = getState()
@@ -1806,6 +1816,64 @@ Plugin = WidgetContainer:extend{
     is_doc_only = false,
 }
 
+local SHORTCUT = "tokindle_check_inbox"
+
+--- SimpleUI's panel that swipes down from the top: its button ids, at most 6.
+local function addToSimpleUIPanel(id)
+    local store = package.loaded["infra/sui_store"]
+    if not (store and store.saveSetting) then return end
+    local slots = store:readSetting("simpleui_qs_bar_slots")
+    slots = type(slots) == "table" and slots or {}
+    if #slots >= 6 then return end -- full: the user picks what goes there
+    slots[#slots + 1] = id
+    store:saveSetting("simpleui_qs_bar_slots", slots)
+end
+
+--- An "Inbox" button with our icon in SimpleUI, when it is installed:
+-- saved like one the user made (SimpleUI forgets, at every start, buttons that
+-- another plugin only registers at run time) and put in the swipe-down panel.
+-- It calls the plugin directly, as an event would not reach it from SimpleUI's
+-- home screen. Added once; removing it there is final.
+local function addSimpleUIButton(path)
+    local QA = package.loaded["features/sui_quickactions"]
+    local st = getState()
+    if st.sui_button or type(QA) ~= "table" or not QA.saveCustomQAConfig then return end
+    local list = QA.getCustomQAList()
+    local mine = false
+    for _, id in ipairs(list) do
+        local cfg = QA.getCustomQAConfig(id)
+        mine = mine or cfg.plugin_key == "tokindle" or cfg.dispatcher_action == SHORTCUT
+    end
+    if not mine then
+        local id = QA.nextCustomQAId()
+        QA.saveCustomQAConfig(id, _("Inbox"), nil, nil, path .. "/icons/tokindle.png",
+            "tokindle", "checkInbox")
+        list[#list + 1] = id
+        QA.saveCustomQAList(list)
+        addToSimpleUIPanel(id)
+    end
+    st.sui_button = true
+    save()
+end
+
+--- Makes "check inbox" something a gesture or a button can point at.
+local function registerShortcuts(path)
+    require("dispatcher"):registerAction(SHORTCUT, { category = "none",
+        event = "ToKindleCheckInbox", title = _("toKindle: check inbox"), general = true })
+    addSimpleUIButton(path)
+end
+
+--- For buttons that call the plugin directly (a name without "on": KOReader
+-- wraps those, and SimpleUI then sees no function).
+function Plugin:checkInbox()
+    safe("check inbox", Shared.checkNow)()
+end
+
+function Plugin:onToKindleCheckInbox()
+    self:checkInbox()
+    return true
+end
+
 function Plugin:init()
     local ok, err = pcall(function()
         Shared.plugin_path = self.path or Shared.plugin_path
@@ -1814,6 +1882,7 @@ function Plugin:init()
         bg.init({ ffiutil = ffiutil, UIManager = UIManager, lfs = lfs, json = codec, logger = logger })
         getState()
         self.ui.menu:registerToMainMenu(self)
+        safe("shortcuts", registerShortcuts)(Shared.plugin_path or "")
         Shared.reschedule(true)
         UIManager:unschedule(Shared.recoverJournal)
         UIManager:scheduleIn(3, Shared.recoverJournal)

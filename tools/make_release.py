@@ -21,6 +21,8 @@ FIXED_TIME = (2026, 1, 1, 0, 0, 0)
 # Only these ship; anything else in the plugin folder stops the build, so a
 # stray file (a test book, a log, an editor backup) never ends up in a release.
 ALLOWED_ROOT = {"cacert.pem"}
+# the plugin's own images, by name (the SimpleUI button uses it)
+ALLOWED_IMAGES = {PLUGIN + "/icons/tokindle.png"}
 
 
 def version():
@@ -49,7 +51,7 @@ def plugin_files():
             at_root = os.path.dirname(full) == base
             if name.endswith(".lua") and not name.startswith("."):
                 out.append((full, rel))
-            elif at_root and name in ALLOWED_ROOT:
+            elif (at_root and name in ALLOWED_ROOT) or rel in ALLOWED_IMAGES:
                 out.append((full, rel))
             else:
                 stray.append(rel)

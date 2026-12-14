@@ -46,6 +46,15 @@ T.describe("check interval", function()
 end)
 
 T.describe("save", function()
+    T.it("remembers that the SimpleUI button was added, across an unpair too", function()
+        local store = H.fake_store()
+        local st = settings.load(store)
+        st.sui_button = true
+        settings.unpair(st)
+        settings.save(store, st)
+        T.eq(settings.load(store).sui_button, true)
+    end)
+
     T.it("writes every key, deletes nils and flushes", function()
         local store = H.fake_store({ token = "old", folder = "/x" })
         local st = settings.load(store)

@@ -21,6 +21,7 @@ local function reset_env()
         online = true,
         disk = {},           -- the settings file: { main, old, mtime }
         log = {},            -- every logger line
+        actions = {},        -- Dispatcher actions the plugin registered
     }
     env.dirs[env.home] = true
     env.dirs[env.settings_dir] = true
@@ -55,13 +56,16 @@ local function install_stubs()
     for _, name in ipairs({ "datastorage", "device", "ui/widget/infomessage", "luasettings", "ui/uimanager",
         "ui/widget/container/widgetcontainer", "ffi/util", "libs/libkoreader-lfs", "logger", "rapidjson",
         "gettext", "ui/network/manager", "ui/widget/buttondialog", "ui/widget/notification", "ui/widget/confirmbox", "ui/downloadmgr",
-        "ui/widget/qrmessage", "apps/filemanager/filemanager", "main", "pluginshare" }) do
+        "ui/widget/qrmessage", "apps/filemanager/filemanager", "main", "pluginshare", "dispatcher", "features/sui_quickactions", "infra/sui_store" }) do
         package.loaded[name] = nil
     end
     for k in pairs(package.loaded) do
         if k:match("^tokindle/") then package.loaded[k] = nil end
     end
 
+    preload["dispatcher"] = function()
+        return { registerAction = function(_, name, value) env.actions[name] = value end }
+    end
     preload["datastorage"] = function()
         return {
             getSettingsDir = function() return env.settings_dir end,
@@ -2108,5 +2112,134 @@ T.describe("main.lua: the 90 second interval", function()
     T.it("longer intervals are the same with Wi-Fi down", function()
         started(60, { standby = true, wifi_off = true })
         T.eq(timer_secs(), 3600)
+    end)
+end)
+
+T.describe("shortcuts (gestures and SimpleUI)", function()
+    --- SimpleUI's store of the user's own quick actions, which outlives restarts.
+    local function simpleui(e)
+        e.sui = e.sui or { list = {}, cfg = {}, settings = {} }
+        local sui = e.sui
+        -- its settings store: the swipe-down panel keeps its buttons there
+        package.loaded["infra/sui_store"] = {
+            readSetting = function(_, k) return sui.settings[k] end,
+            saveSetting = function(_, k, v) sui.settings[k] = v end,
+        }
+        package.loaded["features/sui_quickactions"] = {
+            getCustomQAList = function() return sui.list end,
+            saveCustomQAList = function(l) sui.list = l end,
+            getCustomQAConfig = function(id) return sui.cfg[id] or {} end,
+            nextCustomQAId = function() return "custom_qa_" .. (#sui.list + 1) end,
+            saveCustomQAConfig = function(id, label, path, collection, icon, key, method, action)
+                sui.cfg[id] = { label = label, path = path, collection = collection, icon = icon,
+                    plugin_key = key, plugin_method = method, dispatcher_action = action }
+            end,
+        }
+    end
+
+    T.it("registers a KOReader action that gestures and quick menus can use", function()
+        load_plugin()
+        local a = env.actions.tokindle_check_inbox
+        T.ok(a, "action registered")
+        T.eq(a.event, "ToKindleCheckInbox")
+        T.eq(a.category, "none")
+        T.ok(a.general, "listed under General")
+        T.ok(a.title:find("toKindle", 1, true))
+    end)
+
+    T.it("the action checks the inbox, as Check now does", function()
+        local p, menu = load_plugin()
+        pair(menu)
+        local before = #env.child_fns
+        T.ok(p:onToKindleCheckInbox(), "the event is consumed")
+        T.eq(#env.child_fns, before + 1)
+        T.ok(texts():find("Checking toKindle Inbox", 1, true))
+    end)
+
+    T.it("an unpaired device is told to pair, without asking for Wi-Fi", function()
+        local p = load_plugin()
+        env.online = false
+        p:onToKindleCheckInbox()
+        T.ok(texts():find("Pair this device first", 1, true))
+        T.eq(#env.child_fns, 0)
+    end)
+
+    T.it("offline, the check waits for the network like the menu does", function()
+        local p, menu = load_plugin()
+        pair(menu)
+        env.online = false
+        local before = #env.child_fns
+        p:onToKindleCheckInbox()
+        T.eq(#env.child_fns, before)
+    end)
+
+    local SLOTS = "simpleui_qs_bar_slots"
+
+    T.it("adds a SimpleUI quick action with the toKindle icon", function()
+        local p = load_plugin({ before = simpleui })
+        T.eq(#env.sui.list, 1)
+        local q = env.sui.cfg[env.sui.list[1]]
+        T.eq(q.label, "Inbox") -- longer ones are cut off in the panel
+        -- called on the plugin itself: an event would not reach it from
+        -- SimpleUI's home screen
+        T.eq(q.plugin_key, "tokindle")
+        -- KOReader turns every on...() of a plugin into a callable table,
+        -- which SimpleUI does not accept as a method
+        T.no(q.plugin_method:match("^on"), "not an event handler name")
+        T.eq(type(p[q.plugin_method]), "function")
+        T.eq(q.dispatcher_action, nil)
+        T.eq(q.icon, p.path .. "/icons/tokindle.png")
+        T.ok(H.exists(q.icon), "the icon file ships with the plugin")
+    end)
+
+    T.it("puts it in the panel that swipes down, after the user's buttons", function()
+        load_plugin({ before = function(e)
+            simpleui(e)
+            e.sui.settings[SLOTS] = { "wifi_toggle", "night_mode" }
+        end })
+        local slots = env.sui.settings[SLOTS]
+        T.eq(#slots, 3)
+        T.eq(slots[1], "wifi_toggle")
+        T.eq(slots[3], env.sui.list[1])
+    end)
+
+    T.it("leaves a full panel as it is", function()
+        load_plugin({ before = function(e)
+            simpleui(e)
+            e.sui.settings[SLOTS] = { "a", "b", "c", "d", "e", "f" }
+        end })
+        T.eq(#env.sui.settings[SLOTS], 6)
+        T.eq(#env.sui.list, 1, "still there to be added by hand")
+    end)
+
+    T.it("adds it once only, so a removed button stays removed", function()
+        local p = load_plugin({ before = simpleui })
+        local Plugin = getmetatable(p)
+        local function again()
+            Plugin:new{ path = p.path, ui = { menu = { registerToMainMenu = function() end } } }
+        end
+        again()
+        T.eq(#env.sui.list, 1, "not doubled by the next book or start")
+        T.eq(#env.sui.settings[SLOTS], 1)
+        env.sui.list, env.sui.settings[SLOTS] = {}, {}
+        again()
+        T.eq(#env.sui.list, 0, "not brought back")
+        T.eq(#env.sui.settings[SLOTS], 0)
+    end)
+
+    T.it("does not add a second one next to a button the user made", function()
+        load_plugin({ before = function(e)
+            simpleui(e)
+            e.sui.list = { "custom_qa_1" }
+            e.sui.cfg.custom_qa_1 = { label = "Mine", dispatcher_action = "tokindle_check_inbox" }
+        end })
+        T.eq(#env.sui.list, 1)
+    end)
+
+    T.it("starts without SimpleUI", function()
+        load_plugin()
+        for _, line in ipairs(env.log) do
+            T.no(line:find("shortcut", 1, true), line)
+        end
     end)
 end)
