@@ -58,7 +58,7 @@ local pull = require("tokindle/pull")
 local tls = require("tokindle/tls")
 local transport = require("tokindle/transport")
 
-local VERSION = "0.1.13"
+local VERSION = "0.1.14"
 
 -- JSON codec backed by KOReader's rapidjson binding.
 local codec = {
@@ -782,6 +782,64 @@ local function refreshMenu(menu)
     pcall(menu.updateItems, menu)
 end
 
+--- Puts articles nobody opened into the "toKindle: Unread" collection and
+-- takes them out once they get another outcome (reading.lua decides which).
+-- Collections live in the UI process, so this runs in the parent. Returns
+-- maps record -> true of what was added and removed.
+local function updateUnreadCollection(ch)
+    local added, removed = {}, {}
+    if #ch.add == 0 and #ch.remove == 0 then
+        return added, removed
+    end
+    local ok, err = pcall(function()
+        local rc = require("readcollection")
+        rc:_read()
+        local name = reading_outcomes.UNREAD_COLLECTION
+        local changed = false
+        for _, rec in ipairs(ch.add) do
+            if lfs.attributes(rec.path, "mode") == "file" then
+                if not rc.coll[name] then
+                    rc:addCollection(name)
+                end
+                if not rc:isFileInCollection(rec.path, name) then
+                    rc:addItem(rec.path, name)
+                    changed = true
+                end
+                added[rec] = true
+            end
+        end
+        for _, rec in ipairs(ch.remove) do
+            if rc.coll[name] and rc:isFileInCollection(rec.path, name) then
+                rc:removeItem(rec.path, name, true)
+                changed = true
+            end
+            removed[rec] = true
+        end
+        if changed then
+            rc:write({ [name] = true })
+        end
+    end)
+    if not ok then
+        logger.warn("tokindle: Unread collection not updated:", err)
+    end
+    return added, removed
+end
+
+--- The one reminder about articles nobody opened (reading.lua: once each).
+local function remindUnread(n)
+    if n <= 0 then
+        return
+    end
+    local text = T(N_("1 article toKindle sent is still unread. It's in the \"%2\" collection.",
+        "%1 articles toKindle sent are still unread. They're in the \"%2\" collection.", n),
+        n, reading_outcomes.UNREAD_COLLECTION)
+    if reading() then
+        notifyQuietly(text)
+    else
+        notify(text)
+    end
+end
+
 --- `token` is the one this check sent.
 local function onPullDone(res, manual, token)
     releaseAwake()
@@ -796,8 +854,12 @@ local function onPullDone(res, manual, token)
     end
     rotate.settle(st, res, token)
     local actions = outcome.apply(st, res, os.time())
+    local unread = { add = {}, remove = {}, remind = {} }
     if res.outcomes then
         reading_outcomes.after_send(st, res.outcomes, os.time())
+        unread = reading_outcomes.unread_changes(st, res.outcomes)
+        local added, removed = updateUnreadCollection(unread)
+        reading_outcomes.mark_unread(unread, added, removed)
         if res.outcomes.kind == "ok" then
             logger.info("tokindle: outcomes sent:", #(res.outcomes.sent or {}), "accepted:", res.outcomes.accepted)
         elseif res.outcomes.kind ~= "none" then
@@ -824,6 +886,7 @@ local function onPullDone(res, manual, token)
         pcall(refreshFileBrowser, folder)
         announceBooks(actions.delivered)
     end
+    remindUnread(unread.reminded or 0)
 
     if actions.unpaired then
         notify(_("This device was unpaired"))
@@ -1847,6 +1910,20 @@ local function settingsItems()
                 save()
             end),
             help_text = _("Once a day this e-reader works out what happened to each book toKindle sent it (read, skimmed, stopped, not opened or removed) and sends just that and the day, shown next to the book on tokindle.in. Pages, highlights, notes and reading times stay on the device."),
+        },
+        {
+            text = _("Keep unread articles handy"),
+            enabled_func = function() return getState().share_outcomes == true end,
+            checked_func = function()
+                local st = getState()
+                return st.share_outcomes == true and st.bring_back ~= false
+            end,
+            callback = safe("bring back", function()
+                local st = getState()
+                st.bring_back = st.bring_back == false
+                save()
+            end),
+            help_text = T(_("Articles you haven't opened a week after they arrived go in the \"%1\" collection, and you get one reminder about them. Once you finish one, or leave it half read for a week, it comes out again. Works while \"Share what I read with toKindle\" is on."), reading_outcomes.UNREAD_COLLECTION),
             separator = true,
         },
         {

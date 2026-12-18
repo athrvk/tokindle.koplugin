@@ -211,4 +211,72 @@ function M.after_send(st, r, now)
     st.outcomes_retry_at = now + wait
 end
 
+-- The KOReader collection that holds delivered articles nobody opened, so
+-- they are easy to find again (the server keeps no copy past a day).
+M.UNREAD_COLLECTION = "toKindle: Unread"
+
+--[[--
+After a good send (r.kind == "ok"): what changes in the Unread collection.
+Articles only (a record without a Calibre uuid); a Calibre book stays where
+Calibre put it. An article sent as "untouched" goes in, and the first time,
+the reader is reminded once (unless st.bring_back is false: then nothing
+goes in and nobody is reminded). An article in the collection whose newer
+outcome is anything else comes out.
+Returns { add = {record...}, remove = {record...}, remind = {record...} }.
+The caller marks what it managed with M.mark_unread.
+]]
+function M.unread_changes(st, r)
+    local ch = { add = {}, remove = {}, remind = {} }
+    if type(r) ~= "table" or r.kind ~= "ok" then
+        return ch
+    end
+    local by_id = {}
+    for _, rec in ipairs(st.delivered or {}) do
+        by_id[rec.id] = rec
+    end
+    local on = st.bring_back ~= false
+    for _, e in ipairs(r.sent or {}) do
+        local rec = by_id[e.id]
+        if rec and not rec.uuid and type(rec.path) == "string" and rec.path ~= "" then
+            if e.outcome == "untouched" then
+                if on then
+                    if not rec.in_unread then
+                        ch.add[#ch.add + 1] = rec
+                    end
+                    if not rec.reminded then
+                        ch.remind[#ch.remind + 1] = rec
+                    end
+                end
+            elseif rec.in_unread then
+                ch.remove[#ch.remove + 1] = rec
+            end
+        end
+    end
+    return ch
+end
+
+--- Records what the parent did with M.unread_changes: `added` and `removed`
+-- are maps record -> true of the items it managed. A record in ch.remind
+-- that is now in the collection is marked reminded (once, never again);
+-- ch.reminded is how many, for the one notice.
+function M.mark_unread(ch, added, removed)
+    for _, rec in ipairs(ch.add or {}) do
+        if added and added[rec] then
+            rec.in_unread = true
+        end
+    end
+    for _, rec in ipairs(ch.remove or {}) do
+        if removed and removed[rec] then
+            rec.in_unread = nil
+        end
+    end
+    ch.reminded = 0
+    for _, rec in ipairs(ch.remind or {}) do
+        if rec.in_unread then
+            rec.reminded = true
+            ch.reminded = ch.reminded + 1
+        end
+    end
+end
+
 return M

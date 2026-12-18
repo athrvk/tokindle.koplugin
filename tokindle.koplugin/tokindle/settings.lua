@@ -29,6 +29,7 @@ M.KEY_LIST = {
     "share_outcomes",       -- true / false: the reader's answer; nil: not asked yet
     "outcomes_day",         -- local day (YYYY-MM-DD) of the last good send
     "outcomes_retry_at",    -- after a failed send: no try before this time
+    "bring_back",           -- false: no Unread collection, no reminder (default true)
     -- plugin updates (update.lua); kept on unpair
     "update_auto",          -- check for updates automatically
     "update_checked",       -- time of the last update check
@@ -46,6 +47,7 @@ M.DEFAULTS = {
     waiting = 0,
     waiting_more = false,
     update_auto = true,
+    bring_back = true,
 }
 
 -- 90 seconds, kept in minutes like the others: versions that do not know it
@@ -122,6 +124,9 @@ function M.load(store)
         st.outcomes_day = nil
     end
     st.outcomes_retry_at = tonumber(st.outcomes_retry_at)
+    if type(st.bring_back) ~= "boolean" then
+        st.bring_back = true
+    end
     return st
 end
 
