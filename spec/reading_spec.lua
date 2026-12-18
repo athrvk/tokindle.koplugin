@@ -138,3 +138,57 @@ T.describe("reading.due and after_send", function()
         T.eq(st.outcomes_retry_at, NOW + 7200)
     end)
 end)
+
+T.describe("reading.unread_changes", function()
+    local function st_with(recs, extra)
+        local st = { delivered = recs }
+        for k, v in pairs(extra or {}) do st[k] = v end
+        return st
+    end
+    local function ok(sent) return { kind = "ok", sent = sent } end
+
+    T.it("an untouched article goes in and is reminded about once", function()
+        local a = { id = "a", path = "/b/a.epub" }
+        local st = st_with({ a })
+        local ch = reading.unread_changes(st, ok({ { id = "a", outcome = "untouched" } }))
+        T.eq(#ch.add, 1)
+        T.eq(#ch.remind, 1)
+        reading.mark_unread(ch, { [a] = true }, {})
+        T.eq(a.in_unread, true)
+        T.eq(a.reminded, true)
+        T.eq(ch.reminded, 1)
+        -- the same outcome again (a reinstall that lost sent_outcome): no second reminder
+        local again = reading.unread_changes(st, ok({ { id = "a", outcome = "untouched" } }))
+        T.eq(#again.add, 0, "already in")
+        T.eq(#again.remind, 0, "reminded once")
+    end)
+
+    T.it("any other outcome takes it out", function()
+        local a = { id = "a", path = "/b/a.epub", in_unread = true, reminded = true }
+        local ch = reading.unread_changes(st_with({ a }), ok({ { id = "a", outcome = "skimmed" } }))
+        T.eq(#ch.remove, 1)
+        reading.mark_unread(ch, {}, { [a] = true })
+        T.eq(a.in_unread, nil)
+        T.eq(a.reminded, true)
+    end)
+
+    T.it("Calibre books, a failed send and the setting turned off change nothing", function()
+        local book = { id = "b", path = "/b/b.epub", uuid = "u" }
+        local ch = reading.unread_changes(st_with({ book }), ok({ { id = "b", outcome = "untouched" } }))
+        T.eq(#ch.add + #ch.remind, 0, "a Calibre book")
+        local a = { id = "a", path = "/b/a.epub" }
+        ch = reading.unread_changes(st_with({ a }), { kind = "transient", sent = { { id = "a", outcome = "untouched" } } })
+        T.eq(#ch.add + #ch.remind, 0, "nothing was sent")
+        ch = reading.unread_changes(st_with({ a }, { bring_back = false }), ok({ { id = "a", outcome = "untouched" } }))
+        T.eq(#ch.add + #ch.remind, 0, "turned off")
+    end)
+
+    T.it("an article it could not add is not marked, so nobody is reminded", function()
+        local a = { id = "a", path = "/gone/a.epub" }
+        local ch = reading.unread_changes(st_with({ a }), ok({ { id = "a", outcome = "untouched" } }))
+        reading.mark_unread(ch, {}, {})
+        T.eq(a.in_unread, nil)
+        T.eq(a.reminded, nil)
+        T.eq(ch.reminded, 0)
+    end)
+end)

@@ -90,6 +90,8 @@ To uninstall, delete the folder and the settings file
     **Battery saver** (every hour).
   - *Share what I read with toKindle*: off until you say yes. See
     "What you read" below.
+  - *Keep unread articles handy*: on by default, works while sharing is on.
+    See "What you read" below.
 - **Unpair**: forgets the token on this device, resets the server address to
   the default, and (if Wi-Fi is on) tells the server to retire the token.
   Books still waiting on the server for this device are removed with it.
@@ -192,6 +194,14 @@ last 30 days. Pages, highlights, notes and reading times never leave the
 device. A Calibre book is sent once and not again. The word shows beside the
 book at tokindle.in and is removed with the title about 30 days after the
 book leaves the inbox.
+
+An article you haven't opened a week after it arrived goes in a KOReader
+collection called **toKindle: Unread**, and you get one reminder about it
+(never a second one). Once you finish it, or leave it half read for a week, it
+comes out of the collection after that day's send.
+This is the article's second try: toKindle never sends it again, because the
+server deletes each file a day after delivery. Calibre books stay where
+Calibre put them. Turn it off with *Keep unread articles handy*.
 
 ## Security
 
@@ -339,3 +349,9 @@ Run these first in the KOReader emulator against a test server, then on devices.
     `outcomes_day` in the settings file), the log shows
     `tokindle: outcomes sent`, and tokindle.in/app/inbox shows "Read" on the
     first article.
+21. Unread articles: with sharing on, leave a delivered article unopened for
+    a week (or set its `delivered_at` back 8 days in the settings file and
+    clear `outcomes_day`). After the next check, one box says it is still
+    unread and in the "toKindle: Unread" collection, and the collection holds
+    it. Open and finish it: after the next day's send it is out of the
+    collection, and no second reminder comes.

@@ -56,7 +56,7 @@ local function install_stubs()
     for _, name in ipairs({ "datastorage", "device", "ui/widget/infomessage", "luasettings", "ui/uimanager",
         "ui/widget/container/widgetcontainer", "ffi/util", "libs/libkoreader-lfs", "logger", "rapidjson",
         "gettext", "ui/network/manager", "ui/widget/buttondialog", "ui/widget/notification", "ui/widget/confirmbox", "ui/downloadmgr",
-        "ui/widget/qrmessage", "apps/filemanager/filemanager", "main", "pluginshare", "dispatcher", "features/sui_quickactions", "infra/sui_store" }) do
+        "ui/widget/qrmessage", "apps/filemanager/filemanager", "readcollection", "main", "pluginshare", "dispatcher", "features/sui_quickactions", "infra/sui_store" }) do
         package.loaded[name] = nil
     end
     for k in pairs(package.loaded) do
@@ -1087,7 +1087,7 @@ T.describe("main.lua updates (stubbed KOReader)", function()
         T.eq(#env.child_fns, before + 1, "the check runs in a child")
         finish_child(#env.child_fns, { status = "ok", release = release() })
         local box = last()
-        T.eq(box.text, "toKindle 0.2.0 is available (you have 0.1.13). Update now?")
+        T.eq(box.text, "toKindle 0.2.0 is available (you have 0.1.14). Update now?")
         T.eq(box.ok_text, "Update")
         T.eq(box.cancel_text, "Not now")
         T.ok(find_item(menu.tokindle.sub_item_table_func(), "Update to 0.2.0"))
@@ -1135,7 +1135,7 @@ T.describe("main.lua updates (stubbed KOReader)", function()
         local offer = take(2)
         T.ok(offer, "back on the home screen")
         offer.f()
-        T.eq(last().text, "toKindle 0.2.0 is available (you have 0.1.13). Update now?")
+        T.eq(last().text, "toKindle 0.2.0 is available (you have 0.1.14). Update now?")
         T.eq(last().ok_text, "Update")
         open_view(p, nil)
         T.eq(take(2), nil, "asked once")
@@ -1227,7 +1227,7 @@ T.describe("main.lua updates (stubbed KOReader)", function()
         local s = settings_of(menu.tokindle.sub_item_table_func())
         find_item(s, "Check for updates").callback()
         finish_child(#env.child_fns, { status = "ok" })
-        T.ok(texts():find("toKindle is up to date (version 0.1.13).", 1, true))
+        T.ok(texts():find("toKindle is up to date (version 0.1.14).", 1, true))
         find_item(s, "Check for updates").callback()
         finish_child(#env.child_fns, { status = "transient", error = "x" })
         T.ok(texts():find("Could not check for updates", 1, true))
@@ -1285,18 +1285,18 @@ T.describe("main.lua updates (stubbed KOReader)", function()
     end
 
     T.it("a failed install shows one message, and the update can be tried again", function()
-        local root = plugins_dir({ [LIVE] = "0.1.13" })
+        local root = plugins_dir({ [LIVE] = "0.1.14" })
         local _, menu = start_install({ plugin_root = root })
         local shown = #env.shown
         finish_child(#env.child_fns, { status = "failed", kind = "digest", error = "file check failed" })
         T.eq(#env.shown, shown + 1, "one message")
-        T.eq(last().text, "The update file did not pass its checks, so it was not installed. toKindle 0.1.13 keeps working.")
+        T.eq(last().text, "The update file did not pass its checks, so it was not installed. toKindle 0.1.14 keeps working.")
         T.eq(env.restart, nil)
         T.ok(find_item(menu.tokindle.sub_item_table_func(), "Update to 0.2.0"))
     end)
 
     T.it("an install holds the device awake, lets go on suspend, holds again after the wake", function()
-        local root = plugins_dir({ [LIVE] = "0.1.13" })
+        local root = plugins_dir({ [LIVE] = "0.1.14" })
         local p = start_install({ plugin_root = root })
         local poll = take(1)
         T.ok(poll, "the install is polled")
@@ -1313,7 +1313,7 @@ T.describe("main.lua updates (stubbed KOReader)", function()
     end)
 
     T.it("child killed between the renames: the old version is put back, and the message says so", function()
-        local root = plugins_dir({ [LIVE] = "0.1.13" })
+        local root = plugins_dir({ [LIVE] = "0.1.14" })
         start_install({ plugin_root = root })
         -- what the child left when it was killed
         assert(H.sh("mv " .. H.q(root .. "/" .. LIVE) .. " " .. H.q(root .. "/" .. OLD)))
@@ -1321,16 +1321,16 @@ T.describe("main.lua updates (stubbed KOReader)", function()
         H.write(root .. "/" .. NEW .. "/_meta.lua", 'return { version = "0.2.0" }')
         H.write(env.settings_dir .. "/tokindle_update.lock", tostring(os.time()))
         finish_child(#env.child_fns, { status = "transient", error = "timed out" })
-        T.eq(H.read(root .. "/" .. LIVE .. "/main.lua"), "-- 0.1.13")
+        T.eq(H.read(root .. "/" .. LIVE .. "/main.lua"), "-- 0.1.14")
         T.no(exists(root .. "/" .. OLD))
         T.no(exists(root .. "/" .. NEW))
         T.no(H.exists(env.settings_dir .. "/tokindle_update.lock"), "lock removed")
-        T.eq(last().text, "The update was not installed. toKindle 0.1.13 keeps working. Try again later.")
+        T.eq(last().text, "The update was not installed. toKindle 0.1.14 keeps working. Try again later.")
         T.eq(env.restart, nil)
     end)
 
     T.it("child killed after the swap: the update counts as installed", function()
-        local root = plugins_dir({ [LIVE] = "0.2.0", [OLD] = "0.1.13" })
+        local root = plugins_dir({ [LIVE] = "0.2.0", [OLD] = "0.1.14" })
         start_install({ plugin_root = root })
         finish_child(#env.child_fns, { status = "transient", error = "timed out" })
         T.eq(env.restart, "toKindle 0.2.0 is installed. Restart KOReader now?")
@@ -1338,7 +1338,7 @@ T.describe("main.lua updates (stubbed KOReader)", function()
     end)
 
     T.it("no plugin folder left: says to install by hand (review M6)", function()
-        local root = plugins_dir({ [LIVE] = "0.1.13" })
+        local root = plugins_dir({ [LIVE] = "0.1.14" })
         start_install({ plugin_root = root })
         assert(H.sh("rm -rf " .. H.q(root .. "/" .. LIVE)))
         finish_child(#env.child_fns, { status = "failed", kind = "broken", error = "x" })
@@ -1347,10 +1347,10 @@ T.describe("main.lua updates (stubbed KOReader)", function()
     end)
 
     T.it("a release withdrawn since the check is forgotten (review I2)", function()
-        local root = plugins_dir({ [LIVE] = "0.1.13" })
+        local root = plugins_dir({ [LIVE] = "0.1.14" })
         local _, menu = start_install({ plugin_root = root })
         finish_child(#env.child_fns, { status = "failed", kind = "withdrawn", error = "no longer the latest release" })
-        T.eq(last().text, "That update is no longer offered. toKindle 0.1.13 keeps working.")
+        T.eq(last().text, "That update is no longer offered. toKindle 0.1.14 keeps working.")
         T.no(find_item(menu.tokindle.sub_item_table_func(), "Update to"))
     end)
 
@@ -1374,7 +1374,7 @@ T.describe("main.lua updates (stubbed KOReader)", function()
     end)
 
     T.it("start-up clean-up waits for a running install, and cleans a stale one (review I3)", function()
-        local root = plugins_dir({ [LIVE] = "0.1.13", [NEW] = "0.2.0" })
+        local root = plugins_dir({ [LIVE] = "0.1.14", [NEW] = "0.2.0" })
         load_plugin({ plugin_root = root, before = function(e)
             H.write(e.settings_dir .. "/tokindle_update.lock", tostring(os.time() - 60))
         end })
@@ -1386,13 +1386,13 @@ T.describe("main.lua updates (stubbed KOReader)", function()
         T.no(exists(root .. "/" .. NEW), "a stale lock: cleaned up")
         T.no(H.exists(env.settings_dir .. "/tokindle_update.lock"))
         -- a user's own backup folder is never touched (review M5)
-        local root2 = plugins_dir({ [LIVE] = "0.1.13", ["tokindle.koplugin.old"] = "0.0.9" })
+        local root2 = plugins_dir({ [LIVE] = "0.1.14", ["tokindle.koplugin.old"] = "0.0.9" })
         load_plugin({ plugin_root = root2 })
         T.ok(exists(root2 .. "/tokindle.koplugin.old/main.lua"))
     end)
 
     T.it("Update waits while another install still holds the lock", function()
-        local root = plugins_dir({ [LIVE] = "0.1.13" })
+        local root = plugins_dir({ [LIVE] = "0.1.14" })
         local _, menu = load_plugin({ plugin_root = root })
         local items = pair(menu)
         auto_check(items, { status = "ok", release = release() })
@@ -2366,6 +2366,108 @@ T.describe("main.lua: sharing reading outcomes", function()
         good_check(menu, { outcomes = { kind = "transient", day = "2026-12-18" } })
         T.eq(saved().outcomes_day, nil)
         T.ok(saved().outcomes_retry_at >= os.time() + 3500)
+    end)
+
+    -- KOReader's ReadCollection, as far as the plugin uses it
+    local function fake_collections()
+        local rc = { coll = {}, writes = 0, reads = 0 }
+        function rc:_read() self.reads = self.reads + 1 end
+        function rc:addCollection(name) self.coll[name] = {} end
+        function rc:isFileInCollection(file, name) return self.coll[name] ~= nil and self.coll[name][file] ~= nil end
+        function rc:addItem(file, name) self.coll[name][file] = { file = file } end
+        function rc:removeItem(file, name, no_write)
+            self.coll[name][file] = nil
+            if not no_write then self.writes = self.writes + 1 end
+        end
+        function rc:write() self.writes = self.writes + 1 end
+        package.loaded["readcollection"] = rc
+        return rc
+    end
+    local UNREAD = "toKindle: Unread"
+    local function unread_check(menu, outcome)
+        good_check(menu, { outcomes = { kind = "ok", day = "2026-12-18",
+            sent = { { id = "a1", outcome = outcome, day = "2026-12-18" } } } })
+    end
+    local function reminders()
+        local n = 0
+        for _, w in ipairs(env.shown) do
+            if w.text and w.text:find("still unread", 1, true) then n = n + 1 end
+        end
+        return n
+    end
+
+    T.it("an article nobody opened goes in the Unread collection, with one reminder", function()
+        local dir = H.tmpdir()
+        local file = dir .. "/a.epub"
+        H.write(file, "x")
+        local _, menu = load_plugin({ before = function(e)
+            e.disk.main = { token = "tok", share_outcomes = true,
+                delivered = { { id = "a1", path = file, delivered_at = os.time() - 8 * 86400 } } }
+            e.disk.mtime = os.time()
+        end })
+        local rc = fake_collections()
+        unread_check(menu, "untouched")
+        T.ok(rc.coll[UNREAD] and rc.coll[UNREAD][file], "in the collection")
+        T.eq(rc.writes, 1)
+        T.eq(saved().delivered[1].in_unread, true)
+        T.eq(saved().delivered[1].reminded, true)
+        T.eq(reminders(), 1)
+        local text
+        for _, w in ipairs(env.shown) do
+            if w.text and w.text:find("still unread", 1, true) then text = w.text end
+        end
+        T.eq(text, '1 article toKindle sent is still unread. It\'s in the "toKindle: Unread" collection.')
+        -- opened later: out of the collection, and no new reminder
+        unread_check(menu, "read")
+        T.eq(rc.coll[UNREAD][file], nil, "out again")
+        T.eq(saved().delivered[1].in_unread, nil)
+        T.eq(reminders(), 1, "reminded once")
+        H.rmdir(dir)
+    end)
+
+    T.it("a Calibre book never goes in; turning it off keeps articles out too", function()
+        local dir = H.tmpdir()
+        local file = dir .. "/b.epub"
+        H.write(file, "x")
+        local _, menu = load_plugin({ before = function(e)
+            e.disk.main = { token = "tok", share_outcomes = true,
+                delivered = { { id = "a1", path = file, uuid = "u-1", delivered_at = os.time() - 22 * 86400 } } }
+            e.disk.mtime = os.time()
+        end })
+        local rc = fake_collections()
+        unread_check(menu, "untouched")
+        T.eq(rc.coll[UNREAD], nil, "a Calibre book stays where Calibre put it")
+        T.eq(reminders(), 0)
+
+        local _, menu2 = load_plugin({ before = function(e)
+            e.disk.main = { token = "tok", share_outcomes = true,
+                delivered = { { id = "a1", path = file, delivered_at = os.time() - 8 * 86400 } } }
+            e.disk.mtime = os.time()
+        end })
+        local rc2 = fake_collections()
+        local item = find_item(settings_of(menu2.tokindle.sub_item_table_func()), "Keep unread articles handy")
+        T.ok(item.checked_func(), "on by default")
+        item.callback()
+        T.eq(saved().bring_back, false)
+        T.no(item.checked_func())
+        unread_check(menu2, "untouched")
+        T.eq(rc2.coll[UNREAD], nil)
+        T.eq(reminders(), 0)
+        H.rmdir(dir)
+    end)
+
+    T.it("a broken collection file does not stop the check", function()
+        local _, menu = load_plugin({ before = function(e)
+            e.disk.main = { token = "tok", share_outcomes = true,
+                delivered = { { id = "a1", path = "/nowhere/a.epub", delivered_at = os.time() - 8 * 86400 } } }
+            e.disk.mtime = os.time()
+        end })
+        package.loaded["readcollection"] = { _read = function() error("bad file") end }
+        unread_check(menu, "untouched")
+        T.eq(saved().outcomes_day, "2026-12-18", "the send is still kept")
+        T.eq(saved().delivered[1].sent_outcome, "untouched")
+        T.eq(saved().delivered[1].in_unread, nil)
+        T.eq(saved().delivered[1].reminded, nil, "no reminder about a collection it could not fill")
     end)
 
     T.it("unpairing forgets the answer, so a new pairing asks again", function()
