@@ -42,6 +42,7 @@ local itemfail = require("tokindle/itemfail")
 local journal = require("tokindle/journal")
 local outcome = require("tokindle/outcome")
 local quotes = require("tokindle/quotes")
+local reading_outcomes = require("tokindle/reading")
 local rotate = require("tokindle/rotate")
 local schedule = require("tokindle/schedule")
 local settings = require("tokindle/settings")
@@ -57,7 +58,7 @@ local pull = require("tokindle/pull")
 local tls = require("tokindle/tls")
 local transport = require("tokindle/transport")
 
-local VERSION = "0.1.12"
+local VERSION = "0.1.13"
 
 -- JSON codec backed by KOReader's rapidjson binding.
 local codec = {
@@ -341,6 +342,141 @@ local function partStore(path)
     }
 end
 
+--- Reading outcomes (reading.lua): the facts of one delivered book, read in
+-- the child from what KOReader keeps (the fork inherits BookList's cache and
+-- ReadHistory as the UI process has them). Returns facts_for(record).
+local function outcomeFacts()
+    local util = require("util")
+    local ok_bl, BookList = pcall(require, "ui/widget/booklist")
+    if not (ok_bl and type(BookList) == "table" and BookList.getBookInfo) then
+        BookList = nil
+    end
+    local ok_ds, DocSettings = pcall(require, "docsettings")
+    if not ok_ds then DocSettings = nil end
+    -- when each file was last opened (ReadHistory keeps deleted files too)
+    local last_open = {}
+    local ok_rh, ReadHistory = pcall(require, "readhistory")
+    if ok_rh and type(ReadHistory) == "table" and type(ReadHistory.hist) == "table" then
+        for _, h in ipairs(ReadHistory.hist) do
+            local t = tonumber(h.time)
+            if type(h.file) == "string" and t and t > (last_open[h.file] or 0) then
+                last_open[h.file] = t
+            end
+        end
+    end
+    -- KOReader's reading statistics, matched by partial md5; only while on
+    local stats
+    local cfg = G_reader_settings:readSetting("statistics")
+    local disabled = G_reader_settings:readSetting("plugins_disabled")
+    local stats_on = not (type(cfg) == "table" and cfg.is_enabled == false)
+        and not (type(disabled) == "table" and disabled.statistics)
+    local db = DataStorage:getSettingsDir() .. "/statistics.sqlite3"
+    if stats_on and lfs.attributes(db, "mode") == "file" then
+        local ok_sq, SQ3 = pcall(require, "lua-ljsqlite3/init")
+        local ok_open, conn = false, nil
+        if ok_sq and SQ3 then
+            ok_open, conn = pcall(SQ3.open, db, "ro")
+        end
+        if ok_open and conn then
+            local ok_st, stmt = pcall(conn.prepare, conn,
+                "SELECT pages, total_read_pages, total_read_time, last_open FROM book"
+                .. " WHERE md5 = ? ORDER BY last_open DESC LIMIT 1;")
+            if ok_st and stmt then
+                stats = {
+                    row = function(md5)
+                        local ok_row, row = pcall(function()
+                            return stmt:reset():bind(md5):step()
+                        end)
+                        return ok_row and row or nil
+                    end,
+                    close = function()
+                        pcall(stmt.close, stmt)
+                        pcall(conn.close, conn)
+                    end,
+                }
+            else
+                pcall(conn.close, conn)
+            end
+        end
+    end
+
+    local function bookInfo(path)
+        if BookList then
+            return BookList.getBookInfo(path)
+        end
+        if DocSettings and DocSettings:hasSidecarFile(path) then
+            local ds = DocSettings:open(path)
+            local summary = ds:readSetting("summary")
+            return { been_opened = true, status = type(summary) == "table" and summary.status or "reading",
+                percent_finished = ds:readSetting("percent_finished") }
+        end
+        return { been_opened = false }
+    end
+
+    local function facts_for(rec)
+        local path = rec.path
+        local f = { exists = type(path) == "string" and lfs.attributes(path, "mode") == "file" }
+        local md5 = rec.md5
+        if f.exists then
+            local ok_md5, now_md5 = pcall(util.partialMD5, path)
+            now_md5 = ok_md5 and now_md5 or nil
+            if md5 and now_md5 and now_md5 ~= md5 then
+                f.changed = true -- another file sits at this path now
+                return f
+            end
+            md5 = md5 or now_md5
+            f.md5 = md5
+            local info = bookInfo(path)
+            if type(info) == "table" and info.been_opened then
+                f.opened = true
+                f.status = info.status
+                f.percent = tonumber(info.percent_finished)
+            end
+        end
+        if type(path) == "string" then
+            local t = last_open[realpath(path)] or last_open[path]
+            if t then
+                f.opened = true
+                f.last_open = t
+            end
+        end
+        if md5 and stats then
+            local row = stats.row(md5)
+            if type(row) == "table" then
+                f.pages = tonumber(row[1])
+                f.read_pages = tonumber(row[2])
+                f.read_time = tonumber(row[3])
+                local t = tonumber(row[4])
+                if t and t > 0 and (f.read_pages or 0) > 0 then
+                    f.opened = true
+                    f.last_open = math.max(f.last_open or 0, t)
+                end
+            end
+        end
+        return f
+    end
+    return facts_for, function() if stats then stats.close() end end
+end
+
+--- Today's batch of reading outcomes, built and sent in the child.
+local function childOutcomes(snap, client)
+    local now = os.time()
+    local day = reading_outcomes.day(os.date, now)
+    local facts_for, done = outcomeFacts()
+    local ok, list, md5s = pcall(reading_outcomes.batch, snap.outcomes.records, now, facts_for, os.date)
+    done()
+    if not ok then
+        logger.warn("tokindle: reading outcomes not built:", list)
+        return { kind = "failed", day = day }
+    end
+    if #list == 0 then
+        return { kind = "none", day = day, sent = {}, md5s = md5s }
+    end
+    local r = client:outcomes(list)
+    return { kind = r.kind, day = day, sent = list, md5s = md5s, retry_after = r.retry_after,
+        accepted = r.data and tonumber(r.data.accepted) }
+end
+
 local function childPull(snap)
     local socketutil, makeApi = childDeps(snap)
     -- 15 s per blocking socket wait and no total limit: a large book on slow
@@ -401,6 +537,16 @@ local function childPull(snap)
         max_pages = snap.max_pages,
         alive = alive,
     })
+    -- the reading outcomes (reading.lua) need each saved book's partial md5,
+    -- the key of KOReader's statistics (util.partialMD5, as readerui sets it)
+    for _, d in ipairs(res.delivered or {}) do
+        if type(d.path) == "string" and not d.md5 then
+            local ok_md5, m = pcall(util.partialMD5, d.path)
+            if ok_md5 and type(m) == "string" then
+                d.md5 = m
+            end
+        end
+    end
     -- D17: the Calibre metadata step runs here, not in the UI process
     if snap.calibre and (res.status == "ok" or #res.delivered > 0) and alive() then
         heartbeat(true)
@@ -416,6 +562,17 @@ local function childPull(snap)
             res.meta_skipped = r.skipped
         else
             res.meta_skipped = tostring(r)
+        end
+    end
+    -- once a day, after a good check, and only if the reader said yes
+    if snap.outcomes and res.status == "ok" and alive() then
+        heartbeat(true)
+        local ok, r = pcall(childOutcomes, snap, makeApi(snap.base))
+        if ok then
+            res.outcomes = r
+        else
+            logger.warn("tokindle: reading outcomes failed:", r)
+            res.outcomes = { kind = "failed" }
         end
     end
     return res
@@ -639,6 +796,14 @@ local function onPullDone(res, manual, token)
     end
     rotate.settle(st, res, token)
     local actions = outcome.apply(st, res, os.time())
+    if res.outcomes then
+        reading_outcomes.after_send(st, res.outcomes, os.time())
+        if res.outcomes.kind == "ok" then
+            logger.info("tokindle: outcomes sent:", #(res.outcomes.sent or {}), "accepted:", res.outcomes.accepted)
+        elseif res.outcomes.kind ~= "none" then
+            logger.info("tokindle: reading outcomes not sent:", res.outcomes.kind)
+        end
+    end
     save()
     pcall(jr.clear)
 
@@ -688,6 +853,10 @@ local function onPullDone(res, manual, token)
         if bg.name() == "pull" then
             return
         end
+    end
+    -- devices paired before 0.1.13 are asked once about sharing outcomes
+    if res.status == "ok" and st.token and st.share_outcomes == nil then
+        Shared.queueShareOffer(7)
     end
     -- the daily update check rides on a successful inbox check (Wi-Fi is up)
     if res.status == "ok" and st.update_auto and update.due(st, os.time()) and not Shared.update_installed then
@@ -754,6 +923,8 @@ function Shared.startPull(manual, again)
         skip = itemfail.skip_map(st.item_fail or {}, now),
         max_pages = schedule.pages_allowed(st.sched, now, manual),
         calibre = calibreSnap(st),
+        -- reading outcomes (reading.lua): today's send, if the reader said yes
+        outcomes = reading_outcomes.due(st, now, os.date) and { records = st.delivered or {} } or nil,
     }
     fsio.remove(snap.dl_flag)
     local hold_tried = false
@@ -1227,6 +1398,58 @@ local function stopTokenJobs()
     end
 end
 
+---------------------------------------------------------------- sharing
+
+local SHARE_TEXT = _("Share what you read with toKindle?\n\nIf you say yes, once a day this e-reader works out what happened to each book toKindle sent it (read, skimmed, stopped, not opened or removed) and sends just that and the day. Your pages, highlights, notes and reading times stay here.\n\nYou'll see it next to each book on tokindle.in. Change it any time in Tools > toKindle > Settings.")
+
+--- Asks once whether to share reading outcomes (reading.lua). `lead` is a
+-- line shown above the question (the pairing notice).
+local function askShare(lead)
+    Shared.share_offered = true
+    local ConfirmBox = require("ui/widget/confirmbox")
+    UIManager:show(ConfirmBox:new{
+        text = (lead and (lead .. "\n\n") or "") .. SHARE_TEXT,
+        ok_text = _("Share"),
+        cancel_text = _("Don't share"),
+        flush_events_on_show = true,
+        ok_callback = safe("share yes", function()
+            local st = getState()
+            st.share_outcomes = true
+            st.outcomes_day = nil
+            st.outcomes_retry_at = nil
+            save()
+        end),
+        -- also runs when the box is tapped away: asked once, the answer is no
+        cancel_callback = safe("share no", function()
+            local st = getState()
+            if st.share_outcomes == nil then
+                st.share_outcomes = false
+                save()
+            end
+        end),
+    })
+end
+
+Shared.offerShare = safe("offer share", function()
+    local st = getState()
+    if not st.token or st.share_outcomes ~= nil or Shared.share_offered then return end
+    if reading() or Shared.suspended or Shared.pairing then
+        return -- the next good check outside a book asks
+    end
+    if Shared.arrived or bg.busy() then
+        -- the new-books box is still up, or a check runs: ask a bit later
+        Shared.queueShareOffer(30)
+        return
+    end
+    askShare(nil)
+end)
+
+function Shared.queueShareOffer(seconds)
+    if Shared.share_offered then return end
+    UIManager:unschedule(Shared.offerShare)
+    UIManager:scheduleIn(seconds, Shared.offerShare)
+end
+
 local function pairingFailed(res)
     if res.kind == "tls" then
         return _(outcome.MESSAGES.tls)
@@ -1277,7 +1500,11 @@ Shared.pairPoll = safe("pair poll", function()
             if late then
                 refreshMenu(p.menu) -- stopPairing found no menu: Cancel cleared it
             end
-            notify(_("This device is paired. New books will arrive in the delivery folder."))
+            if st.share_outcomes == nil then
+                askShare(_("This device is paired. New books will arrive in the delivery folder."))
+            else
+                notify(_("This device is paired. New books will arrive in the delivery folder."))
+            end
             Shared.reschedule()
             UIManager:unschedule(Shared.onResumeCheck)
             UIManager:scheduleIn(5, Shared.onResumeCheck)
@@ -1608,6 +1835,18 @@ local function settingsItems()
                 return _("Check interval: Normal")
             end,
             sub_item_table_func = intervalItems,
+        },
+        {
+            text = _("Share what I read with toKindle"),
+            checked_func = function() return getState().share_outcomes == true end,
+            callback = safe("share outcomes", function()
+                local st = getState()
+                st.share_outcomes = st.share_outcomes ~= true
+                st.outcomes_day = nil
+                st.outcomes_retry_at = nil
+                save()
+            end),
+            help_text = _("Once a day this e-reader works out what happened to each book toKindle sent it (read, skimmed, stopped, not opened or removed) and sends just that and the day, shown next to the book on tokindle.in. Pages, highlights, notes and reading times stay on the device."),
             separator = true,
         },
         {

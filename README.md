@@ -88,6 +88,8 @@ To uninstall, delete the folder and the settings file
   - *Check automatically* and *Check interval*: **Fast** (every 90 seconds,
     uses more battery), **Normal** (every 15 minutes, the default) or
     **Battery saver** (every hour).
+  - *Share what I read with toKindle*: off until you say yes. See
+    "What you read" below.
 - **Unpair**: forgets the token on this device, resets the server address to
   the default, and (if Wi-Fi is on) tells the server to retire the token.
   Books still waiting on the server for this device are removed with it.
@@ -174,6 +176,23 @@ is updated by the background check (never in the reader), with a temp file and a
 driver are left alone. If a Calibre wireless session overwrites the file, the
 plugin adds its entries back after the next check.
 
+### What you read
+
+Right after pairing, the plugin asks once whether to share what happened to
+each book it delivered. Nothing is sent until you say yes, and you can turn it
+off any time under Settings.
+
+With it on, the device works out one word per book from KOReader's own
+records (book status, percent read and, if the Reading statistics plugin is
+on, pages and time read): **read**, **skimmed**, **stopped** (not opened for
+a week, or marked abandoned), **not opened** (a week after it arrived, three
+weeks for Calibre books) or **removed unread**. At most once a day, after a
+successful check, it sends that word and the day for books delivered in the
+last 30 days. Pages, highlights, notes and reading times never leave the
+device. A Calibre book is sent once and not again. The word shows beside the
+book at tokindle.in and is removed with the title about 30 days after the
+book leaves the inbox.
+
 ## Security
 
 - HTTPS only, with certificate and host-name checks against the CA bundle in
@@ -220,6 +239,7 @@ dependencies; `main.lua` and `tokindle/bg.lua` are the KOReader glue.
 | `itemfail.lua` | holds a book back after a failed file check |
 | `journal.lua` | saved books survive a stopped check |
 | `outcome.lua` | applies a check's result to the settings |
+| `reading.lua` | the one-word reading outcome per book, and when to send |
 | `rotate.lua` | swaps the token for a new one without losing the pairing |
 | `schedule.lua` | debounce and backoff |
 | `apibase.lua` | server-address rules |
@@ -310,3 +330,12 @@ Run these first in the KOReader emulator against a test server, then on devices.
     continues from the `.part`.
 18. Time one 95 MB book: the log line `tokindle: saved ... bytes ... in N s`
     gives the time per book.
+19. Sharing: pair a fresh device; right after "This device is paired" the
+    plugin asks "Share what you read with toKindle?". Say "Don't share":
+    nothing is sent and the question does not come back; the Settings
+    checkbox is off.
+20. Turn sharing on in Settings, read one delivered article to the end and
+    leave another unopened. On the next day's first check (or after clearing
+    `outcomes_day` in the settings file), the log shows
+    `tokindle: outcomes sent`, and tokindle.in/app/inbox shows "Read" on the
+    first article.

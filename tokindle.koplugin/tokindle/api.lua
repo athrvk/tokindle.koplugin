@@ -395,6 +395,17 @@ function Client:ack(id)
     return r
 end
 
+--- POST /v1/inbox/outcomes: reading outcomes (reading.lua), a list of
+-- { id, outcome, day }. Returns the classified answer; data holds
+-- { accepted, skipped } on success.
+function Client:outcomes(list)
+    local arr = list
+    if self.json.array then
+        arr = self.json.array(list)
+    end
+    return self:call("POST", "/v1/inbox/outcomes", { outcomes = arr })
+end
+
 --- POST /v1/token/revoke: retires this device's own token (best effort, on
 -- Unpair). The server answers 204; a repeat call gets 401 token_revoked,
 -- which also means done; `already` then says that this token was cancelled
