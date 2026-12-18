@@ -56,6 +56,7 @@ local function add_records(st, list, now)
             authors = d.authors,
             size = d.size,
             sha256 = d.sha256,
+            md5 = d.md5,            -- util.partialMD5, for reading.lua
             delivered_at = now,
         }
     end

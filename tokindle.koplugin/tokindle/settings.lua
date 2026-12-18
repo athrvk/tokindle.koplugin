@@ -25,6 +25,10 @@ M.KEY_LIST = {
     "item_fail",            -- map id -> failure record (itemfail.lua)
     "auth_fail",            -- 401s in a row without token_revoked
     "invalid",              -- list items the last check could not read
+    -- reading outcomes (reading.lua)
+    "share_outcomes",       -- true / false: the reader's answer; nil: not asked yet
+    "outcomes_day",         -- local day (YYYY-MM-DD) of the last good send
+    "outcomes_retry_at",    -- after a failed send: no try before this time
     -- plugin updates (update.lua); kept on unpair
     "update_auto",          -- check for updates automatically
     "update_checked",       -- time of the last update check
@@ -111,6 +115,13 @@ function M.load(store)
     if st.update_ask ~= true then
         st.update_ask = nil
     end
+    if type(st.share_outcomes) ~= "boolean" then
+        st.share_outcomes = nil
+    end
+    if type(st.outcomes_day) ~= "string" then
+        st.outcomes_day = nil
+    end
+    st.outcomes_retry_at = tonumber(st.outcomes_retry_at)
     return st
 end
 
@@ -152,6 +163,10 @@ function M.unpair(st)
     st.waiting = 0
     st.waiting_more = false
     st.sched = nil
+    -- a new pairing may be another account: ask about sharing again
+    st.share_outcomes = nil
+    st.outcomes_day = nil
+    st.outcomes_retry_at = nil
 end
 
 return M
